@@ -99,6 +99,12 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Weapon|Beam")
 	float BeamDuration;
 
+	// Each hit on a target with a force shield keeps that shield from recharging for at least this long, full or empty
+	// shield. 0 = no suppression. Read by the game's damage path (HeliAce ApplyShieldSuppression); synced from
+	// economy.js enemyWeapons.suppressionSec.
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Suppression", meta = (ClampMin = "0.0", Units = "s"))
+	float ShieldSuppressionTime = 0.0f;
+
 	UPROPERTY(BlueprintAssignable, BlueprintCallable)
 	FOnWeaponDataPropertyChangedEvent OnWeaponDataPropertyChanged;
 
