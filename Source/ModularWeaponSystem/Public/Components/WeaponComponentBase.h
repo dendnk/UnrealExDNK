@@ -95,6 +95,10 @@ public:
     UFUNCTION(BlueprintPure, Category = "Weapon|Fire")
     bool IsBurstPauseActive() const { return bBurstPauseActive; }
 
+    // Ends a running post-burst pause now, so the next StartFire() starts a fresh burst. Leaves a burst that is still
+    // firing alone. Used by AI owners that override their own fire rhythm (HeliAce commander volleys).
+    void CancelBurstPause();
+
     UFUNCTION(BlueprintPure, Category = "Weapon|Fire")
     float GetBurstPauseDuration() const;
 

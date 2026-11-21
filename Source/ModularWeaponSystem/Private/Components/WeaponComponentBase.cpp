@@ -225,6 +225,15 @@ void UWeaponComponentBase::HandleBurstPauseFinished()
 	bBurstPauseActive = false;
 }
 
+void UWeaponComponentBase::CancelBurstPause()
+{
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(BurstPauseHandle);
+	}
+	bBurstPauseActive = false;
+}
+
 float UWeaponComponentBase::GetBurstPauseDuration() const
 {
 	return IsValid(WeaponDataRuntime) ? WeaponDataRuntime->BurstPauseDuration : 0.f;
