@@ -5,6 +5,7 @@
 #include "Components/PrimitiveComponent.h"
 #include "NiagaraComponent.h"
 #include "NiagaraFunctionLibrary.h"
+#include "TimerManager.h"
 
 const FName UWaterHitLibrary::WaterTag(TEXT("Water"));
 
@@ -37,6 +38,21 @@ UNiagaraComponent* UWaterHitLibrary::SpawnWaterEffect(const UObject* WorldContex
 		return nullptr;
 	}
 
-	return UNiagaraFunctionLibrary::SpawnSystemAtLocation(WorldContextObject, System, Location, FRotator::ZeroRotator,
-		FVector(1.0f), /*bAutoDestroy=*/true, /*bAutoActivate=*/true, ENCPoolMethod::AutoRelease);
+	UNiagaraComponent* Effect = UNiagaraFunctionLibrary::SpawnSystemAtLocation(WorldContextObject, System, Location,
+		FRotator::ZeroRotator, FVector(1.0f), /*bAutoDestroy=*/true, /*bAutoActivate=*/true, ENCPoolMethod::None);
+
+	// The NatureWaterFX impact systems loop forever. Stop spawning shortly after the impact so the particles already
+	// in the air fade out and the component destroys itself; one-shot systems have finished by then anyway. Not pooled:
+	// a pooled component could be reused by the next impact before this timer fires and get stopped early.
+	constexpr float WaterEffectSpawnDuration = 0.75f;
+	UWorld* World = Effect != nullptr ? Effect->GetWorld() : nullptr;
+	if (World != nullptr)
+	{
+		FTimerHandle StopHandle;
+		World->GetTimerManager().SetTimer(StopHandle, FTimerDelegate::CreateWeakLambda(Effect, [Effect]()
+			{
+				Effect->Deactivate();
+			}), WaterEffectSpawnDuration, false);
+	}
+	return Effect;
 }
