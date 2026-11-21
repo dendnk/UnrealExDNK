@@ -41,11 +41,11 @@ UNiagaraComponent* UWaterHitLibrary::SpawnWaterEffect(const UObject* WorldContex
 	UNiagaraComponent* Effect = UNiagaraFunctionLibrary::SpawnSystemAtLocation(WorldContextObject, System, Location,
 		FRotator::ZeroRotator, FVector(1.0f), /*bAutoDestroy=*/true, /*bAutoActivate=*/true, ENCPoolMethod::None);
 
-	// The NatureWaterFX impact systems loop forever. Stop spawning shortly after the impact so the particles already
-	// in the air fade out and the component destroys itself; one-shot systems have finished by then anyway. Not pooled:
+	// A looping system (e.g. the NatureWaterFX impacts) would play forever. Stop it spawning shortly after the impact so
+	// the particles already in the air fade out and the component destroys itself; one-shot systems play out. Not pooled:
 	// a pooled component could be reused by the next impact before this timer fires and get stopped early.
 	constexpr float WaterEffectSpawnDuration = 0.75f;
-	UWorld* World = Effect != nullptr ? Effect->GetWorld() : nullptr;
+	UWorld* World = Effect != nullptr && System->IsLooping() ? Effect->GetWorld() : nullptr;
 	if (World != nullptr)
 	{
 		FTimerHandle StopHandle;
