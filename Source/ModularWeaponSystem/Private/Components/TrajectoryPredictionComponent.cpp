@@ -188,6 +188,8 @@ void UTrajectoryPredictionComponent::PredictAndDrawTrajectory(const FVector& Sta
         DotInstances == nullptr)
     {
         ReportTrajectoryPredictionFailure(static_cast<uint64>(GetUniqueID()) + 1, TEXT("Trajectory prediction cannot render: owner, world, weapon, parent attachment, or dot instances invalid."));
+        // No per-frame Error log once the weapon/parent is gone (G10-6).
+        SetComponentTickEnabled(false);
         return;
     }
 

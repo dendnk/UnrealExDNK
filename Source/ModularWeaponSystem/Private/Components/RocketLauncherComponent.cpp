@@ -105,10 +105,7 @@ void URocketLauncherComponent::FireProjectile()
 		Projectiles.Add(Projectile);
 	}
 
-	if (WeaponDataRuntime->bInfiniteAmmo == false)
-	{
-        SetCurrentMagazineAmmo(GetCurrentMagazineAmmo() - WeaponDataRuntime->AmmoPerShot);
-	}
+	ConsumeAmmo(WeaponDataRuntime->AmmoPerShot);
 
 	SpawnShotFX(MuzzleTransform);
 	PlaySoundAtLocation(WeaponDataRuntime->FXData.FireSound, MuzzleTransform.GetLocation());
@@ -158,17 +155,16 @@ void URocketLauncherComponent::UpdateHomingRocketData()
     HomingTargetsLocation.Empty();
     for (auto It = HomingTargets.CreateIterator(); It; ++It)
     {
-        if (It.Key().IsValid() == false)
+        // Drop the entry when the rocket is gone, or when its target died: GC nulls the value of a
+        // destroyed target (UPROPERTY map) while the rocket key is still valid (audit 2026-11-28 G5-1).
+        AActor* Target = It.Value();
+        if (It.Key().IsValid() == false || !IsValid(Target))
         {
             It.RemoveCurrent();
             continue;
         }
 
-        if (AProjectileBase* Projectile = It.Key().Get())
-        {
-            AActor* Target = It.Value();
-            HomingTargetsLocation.AddUnique(Target->GetActorLocation());
-        }
+        HomingTargetsLocation.AddUnique(Target->GetActorLocation());
     }
 }
 

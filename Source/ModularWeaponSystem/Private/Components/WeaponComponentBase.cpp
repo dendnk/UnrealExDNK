@@ -314,15 +314,17 @@ void UWeaponComponentBase::FireProjectile()
 			SpawnParams
 		);
 
+		if (!IsValid(Projectile))
+		{
+			continue;
+		}
+
 		SetupSpawnedProjectile(Projectile);
 
 		Projectiles.Add(Projectile);
 	}
 
-	if (WeaponDataRuntime->bInfiniteAmmo == false)
-	{
-		SetCurrentMagazineAmmo(GetCurrentMagazineAmmo() - WeaponDataRuntime->AmmoPerShot);
-	}
+	ConsumeAmmo(WeaponDataRuntime->AmmoPerShot);
 
 	SpawnShotFX(MuzzleTransform);
 	PlaySoundAtLocation(WeaponDataRuntime->FXData.FireSound, MuzzleTransform.GetLocation(), WeaponDataRuntime->FXData.FireSoundVolumeMultiplier);
@@ -351,10 +353,7 @@ void UWeaponComponentBase::FireHitscan()
 	SpawnShotFX(MuzzleTransform);
 	PlaySoundAtLocation(WeaponDataRuntime->FXData.FireSound, MuzzleTransform.GetLocation(), WeaponDataRuntime->FXData.FireSoundVolumeMultiplier);
 
-	if (WeaponDataRuntime->bInfiniteAmmo == false)
-	{
-		SetCurrentAmmo(GetCurrentAmmo() - WeaponDataRuntime->AmmoPerShot);
-	}
+	ConsumeAmmo(WeaponDataRuntime->AmmoPerShot);
 
 	if (World->LineTraceSingleByChannel(Hit, Start, End, ECC_Visibility, Params))
 	{
@@ -438,7 +437,9 @@ bool UWeaponComponentBase::HandleProjectileCollisionHit(const FHitResult& Hit)
 
 bool UWeaponComponentBase::CanOwnerFireWeapon() const
 {
-	if (bCanFire == false)
+	// Audit 2026-11-28 G10-2: a reload blocks firing through bIsReloading, so it can't re-enable a weapon its owner
+	// disabled with SetCanFire(false) (the helicopter crash) when it finishes.
+	if (bCanFire == false || bIsReloading)
 	{
 		return false;
 	}
@@ -489,10 +490,7 @@ void UWeaponComponentBase::FireBeam()
 		return;
 	}
 
-	if (WeaponDataRuntime->bInfiniteAmmo == false)
-	{
-		SetCurrentAmmo(GetCurrentAmmo() - WeaponDataRuntime->AmmoPerShot);
-	}
+	ConsumeAmmo(WeaponDataRuntime->AmmoPerShot);
 
 	BroadcastWeaponShotFired(GetShotMuzzleTransform());
 
@@ -524,24 +522,26 @@ void UWeaponComponentBase::HandleOnWeaponDataPropertyChanged()
 	SetProjectileClass(GetProjectileClassByType(WeaponDataRuntime->ProjectileType));
 }
 
+// Audit 2026-11-28 G10-2: no recursion and no lock-up with ReloadTime <= 0 or MaxMagazineAmmo <= 0. A reload only starts
+// when there is something to load, never while one runs, and OnReloadFinished sets the magazine directly.
 void UWeaponComponentBase::Reload()
 {
-	UWorld* const World = GetWorld();
-	if (!IsValid(World))
+	if (bIsReloading || !IsValid(WeaponDataRuntime))
 	{
 		return;
 	}
-
-	bCanFire = false;
-	bIsReloading = true;
-
-	FTimerHandle TimerHandle;
-	float InRate = WeaponDataRuntime->ReloadData.ReloadTime;
-	const bool bIsLoop = false;
-
-	if (InRate > 0)
+	if (WeaponDataRuntime->MaxMagazineAmmo <= 0 || GetCurrentAmmo() <= 0)
 	{
-		World->GetTimerManager().SetTimer(TimerHandle, this, &ThisClass::OnReloadFinished, InRate, bIsLoop);
+		// Nothing to load: the weapon stays empty (the CurrentAmmo gate stops it firing).
+		return;
+	}
+
+	const float InRate = WeaponDataRuntime->ReloadData.ReloadTime;
+	UWorld* const World = GetWorld();
+	if (InRate > 0.f && IsValid(World))
+	{
+		bIsReloading = true;
+		World->GetTimerManager().SetTimer(ReloadHandle, this, &ThisClass::OnReloadFinished, InRate, false);
 	}
 	else
 	{
@@ -551,23 +551,27 @@ void UWeaponComponentBase::Reload()
 
 void UWeaponComponentBase::OnReloadFinished()
 {
-	int32 AmmoToSet = 0;
-	int32 ExcessAmmo = GetCurrentAmmo() - WeaponDataRuntime->MaxMagazineAmmo;
-	if (ExcessAmmo >= 0)
-	{
-		AmmoToSet = WeaponDataRuntime->MaxMagazineAmmo;
-	}
-	else
-	{
-		AmmoToSet = WeaponDataRuntime->MaxMagazineAmmo + ExcessAmmo;
-		ExcessAmmo = 0;
-	}
-
-	SetCurrentAmmo(ExcessAmmo);
-	SetCurrentMagazineAmmo(AmmoToSet);
-
-	bCanFire = true;
 	bIsReloading = false;
+	if (!IsValid(WeaponDataRuntime))
+	{
+		return;
+	}
+	// G10-3: the magazine comes out of CurrentAmmo, which already counts every round left.
+	CurrentMagazineAmmo = FMath::Clamp(GetCurrentAmmo(), 0, FMath::Max(0, WeaponDataRuntime->MaxMagazineAmmo));
+}
+
+void UWeaponComponentBase::ConsumeAmmo(int32 Amount)
+{
+	if (!IsValid(WeaponDataRuntime) || WeaponDataRuntime->bInfiniteAmmo || Amount <= 0)
+	{
+		return;
+	}
+	CurrentAmmo = FMath::Max(0, CurrentAmmo - Amount);
+	CurrentMagazineAmmo = FMath::Clamp(CurrentMagazineAmmo - Amount, 0, CurrentAmmo);
+	if (CurrentMagazineAmmo == 0)
+	{
+		Reload();
+	}
 }
 
 void UWeaponComponentBase::ApplyDamage_Implementation(AActor* DamagedActor, FVector const& HitFromDirection,
@@ -590,9 +594,16 @@ void UWeaponComponentBase::ApplyDamage_Implementation(AActor* DamagedActor, FVec
 
 void UWeaponComponentBase::SetCurrentAmmo(const int32 NewCurrentAmmo)
 {
-	if (CurrentAmmo != NewCurrentAmmo)
+	// G10-3: never negative. An empty magazine with no reload running (it ran dry with nothing left to load) refills
+	// at once when ammo comes back (soldier/commander refills); a magazine never holds more than CurrentAmmo.
+	CurrentAmmo = FMath::Max(0, NewCurrentAmmo);
+	if (IsValid(WeaponDataRuntime) && !WeaponDataRuntime->bInfiniteAmmo)
 	{
-		CurrentAmmo = NewCurrentAmmo;
+		if (CurrentMagazineAmmo == 0 && !bIsReloading)
+		{
+			CurrentMagazineAmmo = FMath::Clamp(CurrentAmmo, 0, FMath::Max(0, WeaponDataRuntime->MaxMagazineAmmo));
+		}
+		CurrentMagazineAmmo = FMath::Min(CurrentMagazineAmmo, CurrentAmmo);
 	}
 }
 
@@ -618,7 +629,9 @@ TSubclassOf<AProjectileBase> UWeaponComponentBase::GetProjectileClassByType(cons
 		return *ProjectileClasses.Find(ProjectileType);
 	}
 
-	return AProjectileBase::StaticClass();
+	// No mapping: return an empty class so FireProjectile does not fire the abstract base into a failed spawn (G10-4).
+	UE_LOG(LogTemp, Warning, TEXT("%s: no ProjectileClasses entry for projectile type %d"), *GetNameSafe(this), static_cast<int32>(ProjectileType));
+	return nullptr;
 }
 
 void UWeaponComponentBase::SetProjectileClass(TSubclassOf<AProjectileBase> NewProjectileClass)
@@ -730,9 +743,13 @@ void UWeaponComponentBase::SetupSpawnedProjectile(AProjectileBase* SpawnedProjec
 
 		SpawnedProjectile->SetLifeSpan(ProjectileLifeSpan);
 
-		SpawnedProjectile->OnProjectileSetupFinished.Broadcast();
+		// Config first, so OnProjectileSetupFinished listeners see the final collision rules; runtime data may be null (G10-5).
+		if (IsValid(WeaponDataRuntime))
+		{
+			SpawnedProjectile->Config.CollisionRuleConfig = WeaponDataRuntime->ProjectileCollisionRuleConfig;
+		}
 
-		SpawnedProjectile->Config.CollisionRuleConfig = WeaponDataRuntime->ProjectileCollisionRuleConfig;
+		SpawnedProjectile->OnProjectileSetupFinished.Broadcast();
 
 		// TODO: Make Interface call to owner of the component to get it`s tag and set ProjectileFaction
 		// SpawnedProjectile->Config.CollisionRuleConfig.ProjectileFactionTag = ModularWeaponSystem::None;

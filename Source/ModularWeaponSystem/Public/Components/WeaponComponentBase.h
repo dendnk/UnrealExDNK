@@ -56,6 +56,11 @@ public:
 
     void OnReloadFinished();
 
+    // Audit 2026-11-28 G10-3: CurrentAmmo is the one ammo counter. Every gate (StartFire/Fire, launchers, bullet time)
+    // reads it and every shot takes from it here, whatever the fire type; it never goes below 0. The magazine only
+    // counts the shots left before the next reload pause (never more than CurrentAmmo). No-op for infinite ammo.
+    void ConsumeAmmo(int32 Amount);
+
 public:
     UFUNCTION(BlueprintCallable, BlueprintNativeEvent, Category = "Weapon|Fire")
     void StartFire();
@@ -172,6 +177,7 @@ protected:
     FTimerHandle FireLoopHandle;
     FTimerHandle BurstHandle;
     FTimerHandle BurstPauseHandle;
+    FTimerHandle ReloadHandle;
     int32 CurrentBurstCount = 0;
     bool bBurstPauseActive = false;
 
