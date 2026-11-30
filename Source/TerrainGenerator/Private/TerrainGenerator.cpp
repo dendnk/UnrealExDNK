@@ -574,7 +574,9 @@ void ATerrainGenerator::BuildGroundMesh(bool bUpdateDarkness)
 		}
 	}
 
-	// Two triangles per cell, wound so faces point up (+Z). Diagonal runs V1 -> V2 (FTerrainHeightField::SampleGrid matches).
+	// Two triangles per cell, wound so faces point up (+Z). Each cell splits along the diagonal whose corners differ less
+	// in height (HeliAce island-back-coast REQ-10: the waterline and other contours follow the ground instead of a
+	// sawtooth); ties keep V1 -> V2. FTerrainHeightField::SampleGrid uses the same rule.
 	for (int32 Y = 0; Y < NumY - 1; ++Y)
 	{
 		for (int32 X = 0; X < NumX - 1; ++X)
@@ -583,6 +585,12 @@ void ATerrainGenerator::BuildGroundMesh(bool bUpdateDarkness)
 			const int32 V1 = V0 + 1;
 			const int32 V2 = V0 + NumX;
 			const int32 V3 = V2 + 1;
+			if (FMath::Abs(Heights[V0] - Heights[V3]) < FMath::Abs(Heights[V1] - Heights[V2]))
+			{
+				Triangles.Append({ V0, V2, V3 });
+				Triangles.Append({ V0, V3, V1 });
+				continue;
+			}
 			Triangles.Append({ V0, V2, V1 });
 			Triangles.Append({ V1, V2, V3 });
 		}

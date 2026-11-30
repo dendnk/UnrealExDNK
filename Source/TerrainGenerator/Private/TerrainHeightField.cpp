@@ -1264,7 +1264,17 @@ float FTerrainHeightField::SampleGridAtColumn(const TArray<float>& Heights, cons
 	const float H01 = Heights[(Y0 + 1) * Grid.NumX + X0];
 	const float H11 = Heights[(Y0 + 1) * Grid.NumX + X0 + 1];
 
-	// Interpolate on the same triangle the mesh uses, so actors sit exactly on the surface.
+	// Interpolate on the same triangle the mesh uses, so actors sit exactly on the surface. Each cell splits along the
+	// diagonal whose corners differ less in height (HeliAce island-back-coast REQ-10: contours such as the waterline
+	// follow the ground instead of zigzagging across a fixed diagonal); ties keep V1 -> V2. ATerrainGenerator's
+	// BuildMesh uses the same rule.
+	if (FMath::Abs(H00 - H11) < FMath::Abs(H10 - H01))
+	{
+		// Diagonal V0 -> V3: triangles (V0, V2, V3) where TY >= TX and (V0, V3, V1) where TX > TY.
+		return TY >= TX
+			? H00 + TX * (H11 - H01) + TY * (H01 - H00)
+			: H00 + TX * (H10 - H00) + TY * (H11 - H10);
+	}
 	return (TX + TY <= 1.f)
 		? H00 + TX * (H10 - H00) + TY * (H01 - H00)
 		: H11 + (1.f - TX) * (H01 - H11) + (1.f - TY) * (H10 - H11);
