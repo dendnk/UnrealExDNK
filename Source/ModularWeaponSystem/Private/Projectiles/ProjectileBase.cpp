@@ -132,11 +132,13 @@ void AProjectileBase::ExplodeProjectile(const FHitResult& Hit, bool bSuppressFx,
 
     bIsAlreadyExploded = true;
     GetWorldTimerManager().ClearTimer(StuckFailsafeTimerHandle);
-    SetActorEnableCollision(false);
 
 #if !UE_BUILD_SHIPPING
+    // Before the collision goes off: listeners (tests) still see the enemies that hold this projectile as a target,
+    // which the end-overlap of SetActorEnableCollision(false) clears (laser-rocket-defense T13).
     OnProjectileEndedNative.Broadcast(this, bDestroyedByOtherProjectile ? EProjectileEndReason::RuleDestroyed : PendingEndReason, Hit);
 #endif
+    SetActorEnableCollision(false);
 
     ApplyAoEDamage(Hit);
 
