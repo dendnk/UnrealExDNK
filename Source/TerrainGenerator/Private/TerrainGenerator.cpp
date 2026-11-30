@@ -122,7 +122,11 @@ namespace
 
 	// Fine end of the grid (MakeGrid): column spacing, and the longest stretch past a land-width corridor's end it covers, cm.
 	constexpr float EndDetailCellSizeX = 250.f;
-	constexpr float MaxEndDetailLength = 20000.f;
+	constexpr float MaxEndDetailLength = 24000.f;
+	// Fine start (HeliAce island-back-coast): columns EndDetailCellSizeX apart from this far before a land-width
+	// corridor's StartX (its short rounded start, beach and shelf) to StartDetailInland past it, cm.
+	constexpr float StartDetailLength = 6000.f;
+	constexpr float StartDetailInland = 5000.f;
 
 	// Shore mask (specs/*-water-surface-and-splash REQ-3): texels along the longer ground side, the depth span, cm, the
 	// mask covers, and how far of it, cm, lies above the water (land kept signed). The water material reads it through the
@@ -332,6 +336,29 @@ FTerrainGrid ATerrainGenerator::MakeGrid() const
 	TArray<float> ColumnXs = FTerrainHeightField::CliffColumnXs(Corridors);
 	AddCliffRockFadeColumns(CliffRockFades(Corridors), ColumnXs);
 	Grid.InsertColumns(ColumnXs, SizeX, 100.f, FTerrainHeightField::CliffZoneSpans(Corridors));
+	// The island's rounded start gets fine columns too, so its coast is smooth (HeliAce island-back-coast REQ-2).
+	if (TerrainType == ETerrainType::Island)
+	{
+		TArray<float> StartXs;
+		for (const FTerrainCorridor& Corridor : Corridors)
+		{
+			const float StartX = FMath::Min(Corridor.StartX, Corridor.EndX);
+			if (Corridor.bDefineLandWidth && StartX > -SizeX * 0.5f)
+			{
+				const float From = FMath::Max(StartX - StartDetailLength, -SizeX * 0.5f + EndDetailCellSizeX);
+				for (float X = From; X <= StartX + StartDetailInland; X += EndDetailCellSizeX)
+				{
+					StartXs.Add(X);
+				}
+			}
+		}
+		if (!StartXs.IsEmpty())
+		{
+			// A clear span outside the grid switches off InsertColumns' cliff-pair rule (columns between pairs go).
+			const FVector2D NoSpan(SizeX, SizeX);
+			Grid.InsertColumns(StartXs, SizeX, EndDetailCellSizeX * 0.4f, MakeArrayView(&NoSpan, 1));
+		}
+	}
 	// Fewer rows on background ground (lane-ground-dressing T29).
 	if (CoarseCellSizeY > Grid.StepY && Corridors.IsValidIndex(DecorationCorridorIndex))
 	{

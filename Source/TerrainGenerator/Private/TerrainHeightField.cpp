@@ -247,7 +247,16 @@ namespace
 	 * cells wide, so every shelf runs on below the water to ShelfEndDepth (ShoreHeight).
 	 */
 	constexpr float MinBeachWidth = 1500.f;
-	constexpr float EndCapBeachWidth = 3000.f;
+	// HeliAce island-back-coast REQ-8: 30 m -> 70 m, so both ends sink slowly (ShoreHeight's end shares) instead of a
+	// ~50 deg drop over the last few metres.
+	constexpr float EndCapBeachWidth = 7000.f;
+
+	/**
+	 * Length of the island's rounded start as a share of the land's half-width (~45 m on the run island). It is placed
+	 * (StartCapBase) so its outline crosses the corridor's centre line exactly at StartX: the lane's land stops at StartX
+	 * (HeliAce island-back-coast D7) while the far sides round off ahead of it.
+	 */
+	constexpr float StartCapShare = 0.6f;
 
 	/** Most of the shore a beach may take; past it the shore widens, so the land still descends to the beach. */
 	constexpr float MaxBeachShare = 0.75f;
@@ -340,10 +349,19 @@ namespace
 	 * radius gap divided by its gradient), so the shore keeps its width around the bumps. In the end, the shore and beach
 	 * widths blend between the two sides, and the beach widens toward the tip (EndCapBeachWidth).
 	 */
-	FShorePoint LocateShore(const FTerrainCorridor& Corridor, TConstArrayView<FEndBump> Bumps, float EndX, float PX, float Offset)
+	FShorePoint LocateShore(const FTerrainCorridor& Corridor, TConstArrayView<FEndBump> Bumps, TConstArrayView<FEndBump> StartBumps,
+		float StartX, float EndX, float PX, float Offset)
 	{
 		FShorePoint Point;
-		const float DX = PX - EndX;
+		// HeliAce island-back-coast REQ-2: the island's start (before StartX) ends the same way, mirrored, with its own
+		// bumps and a much shorter cap (StartCapShare), so the land stops right behind the lane's start.
+		const bool bStart = PX < StartX;
+		const float DX = bStart ? StartX - PX : PX - EndX;
+		const float CapShare = bStart ? StartCapShare : EndCapShare;
+		if (bStart)
+		{
+			Bumps = StartBumps;
+		}
 		float SideShore = 0.f;
 		if (DX <= 0.f)
 		{
@@ -355,18 +373,18 @@ namespace
 		else
 		{
 			const float HalfLand = FMath::Max((Corridor.LandPlusY + Corridor.LandMinusY) * 0.5f, 1.f);
-			const FVector2D Scaled(DX / EndCapShare, Offset - (Corridor.LandPlusY - Corridor.LandMinusY) * 0.5f);
+			const FVector2D Scaled(DX / CapShare, Offset - (Corridor.LandPlusY - Corridor.LandMinusY) * 0.5f);
 			const float Radius = FMath::Max(float(Scaled.Size()), 1.f);
 			const float Psi = FMath::Atan2(float(Scaled.Y), float(Scaled.X));
 			constexpr float DPsi = 0.001f;
 			const float Outline = HalfLand * EndRadius(Bumps, Psi);
 			const float OutlineSlope = HalfLand * (EndRadius(Bumps, Psi + DPsi) - EndRadius(Bumps, Psi - DPsi)) / (2.f * DPsi);
 			// Gradient of Radius - Outline(Psi), back in unscaled X.
-			const FVector2D Gradient((Scaled.X / Radius + OutlineSlope * Scaled.Y / FMath::Square(Radius)) / EndCapShare,
+			const FVector2D Gradient((Scaled.X / Radius + OutlineSlope * Scaled.Y / FMath::Square(Radius)) / CapShare,
 				Scaled.Y / Radius - OutlineSlope * Scaled.X / FMath::Square(Radius));
 			Point.Past = (Radius - Outline) / FMath::Max(float(Gradient.Size()), 0.1f);
 			const float PlusShare = 0.5f + 0.5f * float(Scaled.Y) / Radius;
-			Point.Cap = FMath::SmoothStep(0.f, 1.f, DX / (HalfLand * EndCapShare));
+			Point.Cap = FMath::SmoothStep(0.f, 1.f, DX / (HalfLand * CapShare));
 			SideShore = FMath::Lerp(Corridor.ShoreMinusY, Corridor.ShorePlusY, PlusShare);
 			Point.Beach = FMath::Max3(FMath::Lerp(Corridor.BeachWidthMinusY, Corridor.BeachWidthPlusY, PlusShare), EndCapBeachWidth * Point.Cap,
 				MinBeachWidth);
@@ -409,8 +427,10 @@ namespace
 		// 50 %, then the drop to the seabed. HeliAce findings-2026-11-10 T28: the shelf used to end BeachHeight (80 cm)
 		// below the water, right where the island water turns opaque (ShoreFadeDepth 80 cm), so the drop's corner showed
 		// through the clear shallows as a triangle-shaped edge. Ending the shelf deeper keeps that corner under opaque water.
-		constexpr float WaterlineShare = 0.35f;
-		constexpr float ShelfShare = 0.85f;
+		// At the island's ends (Point.Cap, HeliAce island-back-coast REQ-8) the shelf is shorter and the drop takes most of
+		// the (wider) beach: a smooth descent of ~15 deg at most to the seabed instead of a step.
+		const float WaterlineShare = FMath::Lerp(0.35f, 0.2f, Point.Cap);
+		const float ShelfShare = FMath::Lerp(0.85f, 0.4f, Point.Cap);
 		constexpr float ShelfEndDepth = 250.f;
 		const float ShelfEndZ = Params.WaterLevel - FMath::Min(FMath::Max(ShelfEndDepth, Corridor.BeachHeight), Params.SeaDepth);
 		const float U = (T - DescentEnd) / Beach;
@@ -440,9 +460,10 @@ namespace
 
 	/** bDefineLandWidth: dry land never below the corridor's lowest height; past the edges, down to the seabed. */
 	void ApplyLandWidth(const FTerrainHeightParams& Params, const FVector2D& NoiseOffset, const FTerrainCorridor& Corridor,
-		TConstArrayView<FEndBump> Bumps, float Low, float EndX, float PX, float PY, float Offset, float Weight, float& H)
+		TConstArrayView<FEndBump> Bumps, TConstArrayView<FEndBump> StartBumps, float Low, float StartX, float EndX, float PX, float PY,
+		float Offset, float Weight, float& H)
 	{
-		const FShorePoint Point = LocateShore(Corridor, Bumps, EndX, PX, Offset);
+		const FShorePoint Point = LocateShore(Corridor, Bumps, StartBumps, StartX, EndX, PX, Offset);
 		// The island's end slopes down to the lane's lowest height, so it meets the sea on a beach, not a cliff.
 		const float Land = FMath::Lerp(FMath::Max(H, Low), Low, Point.Cap);
 		const float Shaped = ShoreHeight(Params, Corridor, Point, ShoreT(Params, NoiseOffset, Point, PX, PY), Land);
@@ -749,14 +770,33 @@ namespace
 		const bool bFollow = Corridor.BankMode == ETerrainCorridorBankMode::FollowProfile;
 		const bool bLandWidth = Corridor.bDefineLandWidth && Params.Type == ETerrainType::Island;
 		const FEndBumps EndBumps = bLandWidth ? MakeEndBumps(Params.Seed) : FEndBumps();
+		// The island's start gets its own seeded outline (HeliAce island-back-coast REQ-2), not a mirror of the end's.
+		const FEndBumps StartBumps = bLandWidth ? MakeEndBumps(static_cast<int32>(HashCombine(GetTypeHash(Params.Seed), 0x57A27u))) : FEndBumps();
+		// Where the start's straight sides end: far enough ahead of StartX that the rounded outline (bumps included) meets
+		// the centre line (Offset 0) at StartX.
+		float StartCapBase = StartX;
+		if (bLandWidth)
+		{
+			const float HalfLand = FMath::Max((Corridor.LandPlusY + Corridor.LandMinusY) * 0.5f, 1.f);
+			const float LaneY = -(Corridor.LandPlusY - Corridor.LandMinusY) * 0.5f;
+			float Psi = 0.f;
+			float Radius = 1.f;
+			for (int32 Iteration = 0; Iteration < 6; ++Iteration)
+			{
+				Radius = EndRadius(StartBumps, Psi);
+				Psi = FMath::Asin(FMath::Clamp(LaneY / (HalfLand * Radius), -1.f, 1.f));
+			}
+			StartCapBase = StartX + HalfLand * Radius * FMath::Cos(Psi) * StartCapShare;
+		}
 		TArray<float> Column;
 
 		for (int32 X = 0; X < Grid.NumX; ++X)
 		{
 			const float PX = Grid.ColumnX(X, Params.SizeX);
 			const float OutsideX = FMath::Max3(StartX - PX, PX - EndX, 0.f);
-			// A land-width corridor shapes its island's end itself (LocateShore), so it stays in full force past EndX.
-			const float WeightX = bLandWidth && PX > EndX ? 1.f : FalloffWeight(OutsideX, 0.f, Corridor.Falloff);
+			// A land-width corridor shapes its island's ends itself (LocateShore), so it stays in full force past EndX and,
+			// since HeliAce island-back-coast, before StartX.
+			const float WeightX = bLandWidth && (PX > EndX || PX < StartX) ? 1.f : FalloffWeight(OutsideX, 0.f, Corridor.Falloff);
 			if (WeightX <= 0.f)
 			{
 				continue;
@@ -810,7 +850,7 @@ namespace
 					ApplySideCap(Corridor, RowProfile[Y], Offset, CapDir, CapLength, WeightX, H);
 					if (bLandWidth)
 					{
-						ApplyLandWidth(Params, NoiseOffset, Corridor, EndBumps, Low, EndX, PX, PY, Offset, WeightX, H);
+						ApplyLandWidth(Params, NoiseOffset, Corridor, EndBumps, StartBumps, Low, StartCapBase, EndX, PX, PY, Offset, WeightX, H);
 					}
 					continue;
 				}
@@ -819,7 +859,7 @@ namespace
 				ApplySideCap(Corridor, RowProfile[Y], Offset, CapDir, CapLength, 1.f, Shaped);
 				if (bLandWidth)
 				{
-					ApplyLandWidth(Params, NoiseOffset, Corridor, EndBumps, Low, EndX, PX, PY, Offset, 1.f, Shaped);
+					ApplyLandWidth(Params, NoiseOffset, Corridor, EndBumps, StartBumps, Low, StartCapBase, EndX, PX, PY, Offset, 1.f, Shaped);
 				}
 				H = FMath::Lerp(H, Shaped, WeightX);
 			}
