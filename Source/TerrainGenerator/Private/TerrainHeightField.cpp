@@ -315,6 +315,11 @@ namespace
 	 * Outline radius of the island's end at angle Psi (0 = along +X, +-pi/2 = the straight sides), in units of the land's
 	 * half-width: 1 plus the bumps, faded out toward the sides so the outline joins them without a kink.
 	 */
+	FEndBumps MakeStartBumps(int32 Seed)
+	{
+		return MakeEndBumps(static_cast<int32>(HashCombine(GetTypeHash(Seed), 0x57A27u)));
+	}
+
 	float EndRadius(TConstArrayView<FEndBump> Bumps, float Psi)
 	{
 		float Sum = 0.f;
@@ -771,23 +776,8 @@ namespace
 		const bool bLandWidth = Corridor.bDefineLandWidth && Params.Type == ETerrainType::Island;
 		const FEndBumps EndBumps = bLandWidth ? MakeEndBumps(Params.Seed) : FEndBumps();
 		// The island's start gets its own seeded outline (HeliAce island-back-coast REQ-2), not a mirror of the end's.
-		const FEndBumps StartBumps = bLandWidth ? MakeEndBumps(static_cast<int32>(HashCombine(GetTypeHash(Params.Seed), 0x57A27u))) : FEndBumps();
-		// Where the start's straight sides end: far enough ahead of StartX that the rounded outline (bumps included) meets
-		// the centre line (Offset 0) at StartX.
-		float StartCapBase = StartX;
-		if (bLandWidth)
-		{
-			const float HalfLand = FMath::Max((Corridor.LandPlusY + Corridor.LandMinusY) * 0.5f, 1.f);
-			const float LaneY = -(Corridor.LandPlusY - Corridor.LandMinusY) * 0.5f;
-			float Psi = 0.f;
-			float Radius = 1.f;
-			for (int32 Iteration = 0; Iteration < 6; ++Iteration)
-			{
-				Radius = EndRadius(StartBumps, Psi);
-				Psi = FMath::Asin(FMath::Clamp(LaneY / (HalfLand * Radius), -1.f, 1.f));
-			}
-			StartCapBase = StartX + HalfLand * Radius * FMath::Cos(Psi) * StartCapShare;
-		}
+		const FEndBumps StartBumps = bLandWidth ? MakeStartBumps(Params.Seed) : FEndBumps();
+		const float StartCapBase = bLandWidth ? FTerrainHeightField::IslandStartCapEndX(Corridor, Params.Seed) : StartX;
 		TArray<float> Column;
 
 		for (int32 X = 0; X < Grid.NumX; ++X)
@@ -1243,6 +1233,23 @@ FVector2D FTerrainHeightField::CliffZone(const FTerrainCorridor& Corridor, const
 	return FVector2D(FMath::Min(A, B), FMath::Max(A, B));
 }
 
+float FTerrainHeightField::IslandStartCapEndX(const FTerrainCorridor& Corridor, int32 Seed)
+{
+	// Far enough ahead of StartX that the rounded outline (bumps included) meets the centre line (Offset 0) at StartX.
+	const float StartX = FMath::Min(Corridor.StartX, Corridor.EndX);
+	const FEndBumps StartBumps = MakeStartBumps(Seed);
+	const float HalfLand = FMath::Max((Corridor.LandPlusY + Corridor.LandMinusY) * 0.5f, 1.f);
+	const float LaneY = -(Corridor.LandPlusY - Corridor.LandMinusY) * 0.5f;
+	float Psi = 0.f;
+	float Radius = 1.f;
+	for (int32 Iteration = 0; Iteration < 6; ++Iteration)
+	{
+		Radius = EndRadius(StartBumps, Psi);
+		Psi = FMath::Asin(FMath::Clamp(LaneY / (HalfLand * Radius), -1.f, 1.f));
+	}
+	return StartX + HalfLand * Radius * FMath::Cos(Psi) * StartCapShare;
+}
+
 float FTerrainHeightField::PathWeight(const FTerrainCorridor& Corridor, float HalfWidth, float LocalX, float LocalY)
 {
 	if (HalfWidth <= 0.f)
@@ -1306,9 +1313,9 @@ float FTerrainHeightField::SampleGridAtColumn(const TArray<float>& Heights, cons
 
 	// Interpolate on the same triangle the mesh uses, so actors sit exactly on the surface. Each cell splits along the
 	// diagonal whose corners differ less in height (HeliAce island-back-coast REQ-10: contours such as the waterline
-	// follow the ground instead of zigzagging across a fixed diagonal); ties keep V1 -> V2. ATerrainGenerator's
-	// BuildMesh uses the same rule.
-	if (FMath::Abs(H00 - H11) < FMath::Abs(H10 - H01))
+	// follow the ground instead of zigzagging across a fixed diagonal); ties keep V1 -> V2. Shared with ATerrainGenerator's
+	// BuildMesh via SplitsAlongV0V3.
+	if (SplitsAlongV0V3(H00, H10, H01, H11))
 	{
 		// Diagonal V0 -> V3: triangles (V0, V2, V3) where TY >= TX and (V0, V3, V1) where TX > TY.
 		return TY >= TX

@@ -118,7 +118,17 @@ struct TERRAINGENERATOR_API FTerrainHeightField
 	 */
 	static void Build(const FTerrainHeightParams& Params, const FTerrainGrid& Grid, TArray<float>& OutHeights);
 
-	/** Height at a local XY point, interpolated on the same triangle split the mesh uses (diagonal V1 -> V2). */
+	/**
+	 * True when a grid cell splits along V0 -> V3 instead of V1 -> V2: the diagonal whose corners differ less in height,
+	 * so contours such as the waterline follow the ground (HeliAce island-back-coast REQ-10); ties keep V1 -> V2.
+	 * Corners: V0 (X, Y), V1 (X + 1, Y), V2 (X, Y + 1), V3 (X + 1, Y + 1). BuildMesh and SampleGrid both use it.
+	 */
+	static bool SplitsAlongV0V3(float H0, float H1, float H2, float H3)
+	{
+		return FMath::Abs(H0 - H3) < FMath::Abs(H1 - H2);
+	}
+
+	/** Height at a local XY point, interpolated on the same triangle split the mesh uses (SplitsAlongV0V3). */
 	static float SampleGrid(const TArray<float>& Heights, const FTerrainGrid& Grid, float SizeX, float SizeY, float LocalX, float LocalY);
 
 	/** SampleGrid with the fractional column (Grid.ColumnAt) already known. The grid must be valid for Heights. */
@@ -179,6 +189,12 @@ struct TERRAINGENERATOR_API FTerrainHeightField
 	 * high side and the toe on the low side (REQ-10 of HeliAce's terrain-cliff-drops). Nothing but the cliff goes in here.
 	 */
 	static FVector2D CliffZone(const FTerrainCorridor& Corridor, const FTerrainCliff& Cliff);
+
+	/**
+	 * Local X where an island land-width corridor's rounded start ends and its straight, full-width sides begin (HeliAce
+	 * island-back-coast REQ-2). Before it the land narrows to the shore, which meets the centre line at StartX.
+	 */
+	static float IslandStartCapEndX(const FTerrainCorridor& Corridor, int32 Seed);
 
 	/** Darkens a soft round patch: InOutDarkness[v] = max(itself, Strength * (1 - d / Radius)^2) for vertices within Radius of Center. */
 	static void AddContactDarkening(const FTerrainGrid& Grid, float SizeX, float SizeY, const FVector2D& Center, float Radius, float Strength,

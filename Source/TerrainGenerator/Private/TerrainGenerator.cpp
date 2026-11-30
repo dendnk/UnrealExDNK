@@ -121,12 +121,14 @@ namespace
 	constexpr float WaterFloorThickness = 100.f;
 
 	// Fine end of the grid (MakeGrid): column spacing, and the longest stretch past a land-width corridor's end it covers, cm.
-	constexpr float EndDetailCellSizeX = 250.f;
+	// HeliAce island-back-coast: 250 -> 500 cm, the coarsest step whose coast showed no polygon edges in PIE (1000 did),
+	// with the per-cell diagonal; it keeps the wider ends' vertex count (generation time) down.
+	constexpr float EndDetailCellSizeX = 500.f;
 	constexpr float MaxEndDetailLength = 24000.f;
 	// Fine start (HeliAce island-back-coast): columns EndDetailCellSizeX apart from this far before a land-width
 	// corridor's StartX (its short rounded start, beach and shelf) to StartDetailInland past it, cm.
-	constexpr float StartDetailLength = 6000.f;
-	constexpr float StartDetailInland = 5000.f;
+	constexpr float StartDetailLength = 4000.f;
+	constexpr float StartDetailInland = 1000.f;
 
 	// Shore mask (specs/*-water-surface-and-splash REQ-3): texels along the longer ground side, the depth span, cm, the
 	// mask covers, and how far of it, cm, lies above the water (land kept signed). The water material reads it through the
@@ -603,7 +605,7 @@ void ATerrainGenerator::BuildGroundMesh(bool bUpdateDarkness)
 
 	// Two triangles per cell, wound so faces point up (+Z). Each cell splits along the diagonal whose corners differ less
 	// in height (HeliAce island-back-coast REQ-10: the waterline and other contours follow the ground instead of a
-	// sawtooth); ties keep V1 -> V2. FTerrainHeightField::SampleGrid uses the same rule.
+	// sawtooth); ties keep V1 -> V2 (FTerrainHeightField::SplitsAlongV0V3, shared with SampleGrid).
 	for (int32 Y = 0; Y < NumY - 1; ++Y)
 	{
 		for (int32 X = 0; X < NumX - 1; ++X)
@@ -612,7 +614,7 @@ void ATerrainGenerator::BuildGroundMesh(bool bUpdateDarkness)
 			const int32 V1 = V0 + 1;
 			const int32 V2 = V0 + NumX;
 			const int32 V3 = V2 + 1;
-			if (FMath::Abs(Heights[V0] - Heights[V3]) < FMath::Abs(Heights[V1] - Heights[V2]))
+			if (FTerrainHeightField::SplitsAlongV0V3(Heights[V0], Heights[V1], Heights[V2], Heights[V3]))
 			{
 				Triangles.Append({ V0, V2, V3 });
 				Triangles.Append({ V0, V3, V1 });
