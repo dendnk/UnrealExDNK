@@ -247,8 +247,8 @@ namespace
 	 * cells wide, so every shelf runs on below the water to ShelfEndDepth (ShoreHeight).
 	 */
 	constexpr float MinBeachWidth = 1500.f;
-	// HeliAce island-back-coast REQ-8: 30 m -> 70 m, so both ends sink slowly (ShoreHeight's end shares) instead of a
-	// ~50 deg drop over the last few metres.
+	// HeliAce island-back-coast REQ-8: 30 m -> 70 m, so both ends sink slowly through the visible shallows (ShoreHeight's
+	// even end slope) instead of a ~50 deg drop over the last few metres.
 	constexpr float EndCapBeachWidth = 7000.f;
 
 	/**
@@ -432,12 +432,15 @@ namespace
 		// 50 %, then the drop to the seabed. HeliAce findings-2026-11-10 T28: the shelf used to end BeachHeight (80 cm)
 		// below the water, right where the island water turns opaque (ShoreFadeDepth 80 cm), so the drop's corner showed
 		// through the clear shallows as a triangle-shaped edge. Ending the shelf deeper keeps that corner under opaque water.
-		// At the island's ends (Point.Cap, HeliAce island-back-coast REQ-8) the shelf is shorter and the drop takes most of
-		// the (wider) beach: a smooth descent of ~15 deg at most to the seabed instead of a step.
-		const float WaterlineShare = FMath::Lerp(0.35f, 0.2f, Point.Cap);
-		const float ShelfShare = FMath::Lerp(0.85f, 0.4f, Point.Cap);
+		// At the island's ends (Point.Cap, HeliAce island-back-coast REQ-8, user 2026-11-30) what the player sees has to be
+		// smooth: from the beach top down past the depth where the water turns opaque. There the beach and the shelf become
+		// one straight, even slope (the waterline share matches both slopes) over the end's wide beach, ~3 deg (~5 with the
+		// coastline noise) across many grid cells. The drop past ShelfEndZ may be steep: it lies under opaque water.
 		constexpr float ShelfEndDepth = 250.f;
 		const float ShelfEndZ = Params.WaterLevel - FMath::Min(FMath::Max(ShelfEndDepth, Corridor.BeachHeight), Params.SeaDepth);
+		constexpr float ShelfShare = 0.85f;
+		const float EvenWaterlineShare = ShelfShare * Corridor.BeachHeight / FMath::Max(BeachZ - ShelfEndZ, 1.f);
+		const float WaterlineShare = FMath::Lerp(0.35f, EvenWaterlineShare, Point.Cap);
 		const float U = (T - DescentEnd) / Beach;
 		if (U < WaterlineShare)
 		{
