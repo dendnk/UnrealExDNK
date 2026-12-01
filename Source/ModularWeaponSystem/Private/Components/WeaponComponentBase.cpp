@@ -90,6 +90,12 @@ void UWeaponComponentBase::StartFire_Implementation()
 		return;
 	}
 
+	// A blocked shot line starts nothing: no OnFireStarted, no burst, no cooldown (enemy-fire-line-of-sight REQ-4).
+	if (IsOwnerShotLineBlocked())
+	{
+		return;
+	}
+
 	if (IsValid(WeaponDataRuntime) == false)
 	{
 		return;
@@ -145,6 +151,12 @@ void UWeaponComponentBase::Fire()
 		return;
 	}
 
+	// Blocked line: skip the shot, spend nothing; a FullAuto loop retries on its next tick (REQ-4).
+	if (IsOwnerShotLineBlocked())
+	{
+		return;
+	}
+
 	switch (WeaponDataRuntime->FireType)
 	{
 	case EFireType::Projectile:
@@ -179,6 +191,13 @@ namespace
 
 void UWeaponComponentBase::HandleBurstFire()
 {
+	// A blocked line holds the burst where it is: BurstHandle keeps ticking and the burst picks up on the next tick
+	// with a clear line, without burning burst shots (enemy-fire-line-of-sight REQ-4).
+	if (CanOwnerFireWeapon() && IsOwnerShotLineBlocked())
+	{
+		return;
+	}
+
 	++CurrentBurstCount;
 	Fire();
 
@@ -453,6 +472,12 @@ bool UWeaponComponentBase::CanOwnerFireWeapon() const
 	return IWeaponUserInterface::Execute_CanFireWeapon(Owner, const_cast<UWeaponComponentBase*>(this));
 }
 
+bool UWeaponComponentBase::IsOwnerShotLineBlocked() const
+{
+	const IWeaponUserInterface* WeaponUser = Cast<IWeaponUserInterface>(GetOwner());
+	return WeaponUser != nullptr && WeaponUser->IsShotLineBlocked(this);
+}
+
 FTransform UWeaponComponentBase::GetShotMuzzleTransform() const
 {
 	if (IsValid(WeaponDataRuntime) == false)
@@ -481,6 +506,24 @@ FTransform UWeaponComponentBase::GetShotMuzzleTransform() const
 	}
 
 	return GetMuzzleTransform();
+}
+
+FVector UWeaponComponentBase::GetShotMuzzleLocation() const
+{
+	AActor* Owner = GetOwner();
+	if (IsValid(WeaponDataRuntime) && IsValid(Owner) && Owner->GetClass()->ImplementsInterface(UWeaponUserInterface::StaticClass()))
+	{
+		const FTransform OwnerResolvedMuzzleTransform = IWeaponUserInterface::Execute_GetMuzzleTransform(
+			Owner,
+			const_cast<UWeaponComponentBase*>(this),
+			WeaponDataRuntime->MuzzleSocketName,
+			EWeaponMuzzleTransformUsage::Preview);
+		if (!OwnerResolvedMuzzleTransform.Equals(FTransform::Identity))
+		{
+			return OwnerResolvedMuzzleTransform.GetLocation();
+		}
+	}
+	return GetMuzzleTransform().GetLocation();
 }
 
 void UWeaponComponentBase::FireBeam()

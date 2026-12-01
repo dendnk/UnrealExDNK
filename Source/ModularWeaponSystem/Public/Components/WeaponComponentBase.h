@@ -40,6 +40,8 @@ protected:
     virtual void AdjustProjectileSpawnTransform(FVector& InOutSpawnLocation, FVector& InOutShotDirection) const {}
     virtual bool HandleProjectileCollisionHit(const FHitResult& Hit);
     bool CanOwnerFireWeapon() const;
+    // The owner's IWeaponUserInterface::IsShotLineBlocked (false without the interface).
+    bool IsOwnerShotLineBlocked() const;
     virtual FTransform GetShotMuzzleTransform() const;
     void BroadcastWeaponShotFired(const FTransform& MuzzleTransform);
     void BroadcastWeaponHitscanHit(const FHitResult& Hit);
@@ -79,6 +81,10 @@ public:
 
     UFUNCTION(BlueprintPure, Category = "Weapon|Data")
     UWeaponDataAsset* GetWeaponDataAsset() const { return WeaponDataAsset; };
+
+    // Where the next shot leaves from, for owners that check the shot line. Asks the owner with Usage Preview, so it
+    // doesn't advance a muzzle-socket cycle or re-roll aim error the way a Shot query does.
+    FVector GetShotMuzzleLocation() const;
 
     UFUNCTION(BlueprintPure, Category = "Weapon|Data")
     UWeaponDataAsset* GetWeaponDataRuntime() const { return WeaponDataRuntime; };
