@@ -312,6 +312,7 @@ FTerrainHeightParams ATerrainGenerator::MakeHeightParams() const
 	Params.SeaDepth = SeaDepth;
 	Params.CoastlineNoise = CoastlineNoise;
 	Params.NoiseOriginY = NoiseOriginY;
+	Params.NoiseOriginX = NoiseOriginX;
 	Params.WaterLevel = WaterLevel;
 	Params.Corridors = Corridors;
 	return Params;

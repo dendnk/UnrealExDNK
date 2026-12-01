@@ -145,6 +145,11 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrain|Shape")
 	float NoiseOriginY = 0.f;
 
+	/** Offset (cm) added to X wherever the height and coastline noise is sampled, like NoiseOriginY: a generated island
+	 * sets it to its centre's distance from a fixed world anchor, so its ground doesn't move when its extents do. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrain|Shape")
+	float NoiseOriginX = 0.f;
+
 
 	/** Builds the water plane and its solid floor. The water surface blocks like the ground does. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrain|Water")

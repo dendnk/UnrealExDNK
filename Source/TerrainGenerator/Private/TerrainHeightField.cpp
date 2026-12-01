@@ -250,6 +250,9 @@ namespace
 	// HeliAce island-back-coast REQ-8: 30 m -> 70 m, so both ends sink slowly through the visible shallows (ShoreHeight's
 	// even end slope) instead of a ~50 deg drop over the last few metres.
 	constexpr float EndCapBeachWidth = 7000.f;
+	// The island's back (its start) stays short (REQ-1: dry land ends within one start cap behind the lane's start), so
+	// its tip gets a narrower beach (user 2026-11-30: after T13 moved the noise, 70 m reached 45 m behind the lane; 45 m left the visible band too short).
+	constexpr float StartCapBeachWidth = 5500.f;
 
 	/**
 	 * Length of the island's rounded start as a share of the land's half-width (~45 m on the run island). It is placed
@@ -391,7 +394,7 @@ namespace
 			const float PlusShare = 0.5f + 0.5f * float(Scaled.Y) / Radius;
 			Point.Cap = FMath::SmoothStep(0.f, 1.f, DX / (HalfLand * CapShare));
 			SideShore = FMath::Lerp(Corridor.ShoreMinusY, Corridor.ShorePlusY, PlusShare);
-			Point.Beach = FMath::Max3(FMath::Lerp(Corridor.BeachWidthMinusY, Corridor.BeachWidthPlusY, PlusShare), EndCapBeachWidth * Point.Cap,
+			Point.Beach = FMath::Max3(FMath::Lerp(Corridor.BeachWidthMinusY, Corridor.BeachWidthPlusY, PlusShare), (bStart ? StartCapBeachWidth : EndCapBeachWidth) * Point.Cap,
 				MinBeachWidth);
 		}
 		Point.Shore = FMath::Max3(SideShore, Point.Beach / MaxBeachShare, 1.f);
@@ -406,7 +409,7 @@ namespace
 			return 0.f;
 		}
 		// Coastline noise only moves the drop within the shore, never into the land.
-		const float Coast = FMath::PerlinNoise2D(FVector2D(PX, PY + Params.NoiseOriginY) * (Params.NoiseScale * 3.f) - NoiseOffset) * 0.5f + 0.5f;
+		const float Coast = FMath::PerlinNoise2D(FVector2D(PX + Params.NoiseOriginX, PY + Params.NoiseOriginY) * (Params.NoiseScale * 3.f) - NoiseOffset) * 0.5f + 0.5f;
 		return FMath::Clamp(Point.Past / Point.Shore * (1.f + Params.CoastlineNoise * Coast), 0.f, 1.f);
 	}
 
@@ -1031,7 +1034,7 @@ float FTerrainHeightField::SampleBase(const FTerrainHeightParams& Params, const 
 	const bool bRidges = Params.RidgeWeight > 0.f;
 	for (int32 Octave = 0; Octave < Params.Octaves; ++Octave)
 	{
-		const float Noise = FMath::PerlinNoise2D(FVector2D(X, Y + Params.NoiseOriginY) * Frequency + NoiseOffset);
+		const float Noise = FMath::PerlinNoise2D(FVector2D(X + Params.NoiseOriginX, Y + Params.NoiseOriginY) * Frequency + NoiseOffset);
 		Sum += Amplitude * Noise;
 		if (bRidges)
 		{
@@ -1068,7 +1071,7 @@ float FTerrainHeightField::SampleBase(const FTerrainHeightParams& Params, const 
 	float Edge = FMath::Min(EdgeX, EdgeY);
 
 	// Only ever pushes the shore inward, so the mesh border always stays under water.
-	const float Coast = FMath::PerlinNoise2D(FVector2D(X, Y + Params.NoiseOriginY) * (Params.NoiseScale * 3.f) - NoiseOffset);
+	const float Coast = FMath::PerlinNoise2D(FVector2D(X + Params.NoiseOriginX, Y + Params.NoiseOriginY) * (Params.NoiseScale * 3.f) - NoiseOffset);
 	Edge -= Params.CoastlineNoise * (Coast * 0.5f + 0.5f);
 
 	const float Mask = FMath::SmoothStep(0.f, 1.f, Edge);

@@ -33,6 +33,10 @@ struct TERRAINGENERATOR_API FTerrainHeightParams
 	 * move across Y while every seed keeps its ground: a shift of the actor by -D is cancelled by NoiseOriginY = D. */
 	float NoiseOriginY = 0.f;
 
+	/** The same along X (HeliAce island-back-coast T13): a mesh centred D further along X than its noise anchor sets
+	 * NoiseOriginX = D, so the ground stays put in world X whatever the mesh's extents. */
+	float NoiseOriginX = 0.f;
+
 	float WaterLevel = 0.f;
 
 	TArray<FTerrainCorridor> Corridors;
