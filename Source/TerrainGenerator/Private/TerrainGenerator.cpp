@@ -444,6 +444,13 @@ void ATerrainGenerator::GenerateGround()
 	UpdateWater();
 }
 
+void ATerrainGenerator::GenerateGround(TArray<float>&& PrebuiltHeights)
+{
+	GenerateTimings = FTerrainGenerateTimings();
+	BuildGroundMesh(/*bUpdateDarkness*/ false, &PrebuiltHeights);
+	UpdateWater();
+}
+
 bool ATerrainGenerator::HasGroundCollision() const
 {
 	if (Ground == nullptr || Ground->GetNumSections() == 0)
@@ -457,7 +464,7 @@ bool ATerrainGenerator::HasGroundCollision() const
 		FCollisionQueryParams(SCENE_QUERY_STAT(TerrainGroundCollisionReady)));
 }
 
-void ATerrainGenerator::BuildGroundMesh(bool bUpdateDarkness)
+void ATerrainGenerator::BuildGroundMesh(bool bUpdateDarkness, TArray<float>* PrebuiltHeights)
 {
 	SpawnStream.Initialize(Seed);
 	Ground->bUseAsyncCooking = bAsyncCollisionCooking;
@@ -479,7 +486,14 @@ void ATerrainGenerator::BuildGroundMesh(bool bUpdateDarkness)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(TerrainGenerator_HeightField);
 		FStageTimer Timer(GenerateTimings.HeightFieldMs);
-		FTerrainHeightField::Build(MakeHeightParams(), Grid, Heights);
+		if (PrebuiltHeights != nullptr && PrebuiltHeights->Num() == Grid.NumX * Grid.NumY)
+		{
+			Heights = MoveTemp(*PrebuiltHeights);
+		}
+		else
+		{
+			FTerrainHeightField::Build(MakeHeightParams(), Grid, Heights);
+		}
 	}
 	const double ArraysStart = FPlatformTime::Seconds();
 

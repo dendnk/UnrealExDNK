@@ -2,7 +2,12 @@
 
 #include "Algo/AnyOf.h"
 #include "Algo/BinarySearch.h"
+#include "Async/ParallelFor.h"
 #include "Math/RandomStream.h"
+#include "TerrainCoastline.h"
+#include "TerrainIslandEnds.h"
+
+using namespace TerrainIslandEnds;
 
 namespace
 {
@@ -238,221 +243,317 @@ namespace
 		}
 	}
 
-	/** Length of the island's end past the corridor's EndX, before its bumps, as a share of the land's half-width. */
-	constexpr float EndCapShare = 0.9f;
-
 	/**
-	 * Narrowest beach shelf on any coast (bDefineLandWidth), and the width the island's end grows it to at its tip, cm.
-	 * The mesh's waterline is only smooth where the ground runs through the water on an even slope at least two grid
-	 * cells wide, so every shelf runs on below the water to ShelfEndDepth (ShoreHeight).
+	 * The lane's run-in at both island tips (HeliAce specs/<status>-island-coastline-rebuild REQ-5, D1, D3): an envelope
+	 * at beach height where the coastline crosses the lane's centre line, rising inland at SlopeDeg. Every row's profile
+	 * goes through SmoothMin with it, so the lane starts and ends at beach height and eases into its noise profile.
 	 */
-	constexpr float MinBeachWidth = 1500.f;
-	// HeliAce island-back-coast REQ-8: 30 m -> 70 m, so both ends sink slowly through the visible shallows (ShoreHeight's
-	// even end slope) instead of a ~50 deg drop over the last few metres.
-	constexpr float EndCapBeachWidth = 7000.f;
-	// The island's back (its start) stays short (REQ-1: dry land ends within one start cap behind the lane's start), so
-	// its tip gets a narrower beach (user 2026-11-30: after T13 moved the noise, 70 m reached 45 m behind the lane; 45 m left the visible band too short).
-	constexpr float StartCapBeachWidth = 5500.f;
-
-	/**
-	 * Length of the island's rounded start as a share of the land's half-width (~45 m on the run island). It is placed
-	 * (StartCapBase) so its outline crosses the corridor's centre line exactly at StartX: the lane's land stops at StartX
-	 * (HeliAce island-back-coast D7) while the far sides round off ahead of it.
-	 */
-	constexpr float StartCapShare = 0.6f;
-
-	/** Most of the shore a beach may take; past it the shore widens, so the land still descends to the beach. */
-	constexpr float MaxBeachShare = 0.75f;
-
-	/** A bump on the outline of an island's end: a peninsula (Amount > 0) or a bay (< 0). Angles in radians, 0 = +X. */
-	struct FEndBump
+	struct FIslandRunIn
 	{
-		float Angle = 0.f;
-		float Width = 0.2f;
-		float Amount = 0.f;
-	};
+		/** Steepest run-in along the lane (D1), degrees. */
+		static constexpr float SlopeDeg = 8.f;
+		/** Smooth-min blend where the run-in meets the profile, cm (no kink). */
+		static constexpr float Blend = 100.f;
 
-	using FEndBumps = TArray<FEndBump, TInlineAllocator<10>>;
+		float BeachTopZ = 0.f;
+		/** Where the coastline crosses the lane's centre line, local X. */
+		float BackTipX = 0.f;
+		float FrontTipX = 0.f;
+		float Slope = 0.f;
 
-	/**
-	 * One or two peninsulas and a bay, seeded per island, at least 0.6 rad apart, plus a few small wobbles anywhere round
-	 * the end, so its coast is irregular like the island's start instead of an even curve.
-	 */
-	FEndBumps MakeEndBumps(int32 Seed)
-	{
-		FRandomStream Stream(HashCombine(GetTypeHash(Seed), 0x51A4DEu));
-		FEndBumps Bumps;
-		auto Add = [&Stream, &Bumps](float AngleLimit, float MinWidth, float MaxWidth, float MinAmount, float MaxAmount)
+		void Init(const FTerrainHeightParams& Params, const FTerrainCorridor& Corridor, const FIslandCoastline& Coast)
 		{
-			for (int32 Try = 0; Try < 32; ++Try)
+			BeachTopZ = Params.WaterLevel + Corridor.BeachHeight;
+			const FVector2D Tips = Coast.CrossingsAtY(Corridor.CenterY);
+			BackTipX = Tips.X;
+			FrontTipX = Tips.Y;
+			Slope = FMath::Tan(FMath::DegreesToRadians(SlopeDeg));
+		}
+
+		/**
+		 * Clear start (REQ-6): over this distance from each tip the lane rises at most SlopeDeg, also where the plain run-in
+		 * already let go and the lane's own profile climbs at its MaxSlopeDeg (15 deg seen at +130 m). Spawn sits 2 m past
+		 * the back tip; the check runs 150 m from it.
+		 */
+		static constexpr float ClearLength = 16000.f;
+
+		/** Per column: the envelope the lane rows go through (+inf where it never binds). */
+		TArray<float> Lane;
+
+		/** The plain run-in: beach height at both tips, rising inland at SlopeDeg. Far rows keep this one. */
+		float Envelope(float PX) const
+		{
+			return BeachTopZ + Slope * FMath::Max(FMath::Min(PX - BackTipX, FrontTipX - PX), 0.f);
+		}
+
+		/**
+		 * The lane's envelope from its profile before the run-in: from each tip it climbs at most Slope per cm, but never
+		 * more than Blend above the profile, so where the profile stays under SlopeDeg the smooth min leaves it exact. Past
+		 * ClearLength it stops at the first column that no longer binds (no seam), at the latest at the island's middle.
+		 */
+		void BuildLane(const FTerrainGrid& Grid, float SizeX, TConstArrayView<float> Profile)
+		{
+			Lane.Init(TNumericLimits<float>::Max(), Grid.NumX);
+			const float MidX = (BackTipX + FrontTipX) * 0.5f;
+			auto Pass = [&](int32 First, int32 Last, int32 Dir, float TipX)
 			{
-				const float Angle = float(Stream.FRandRange(-AngleLimit, AngleLimit));
-				if (!Bumps.ContainsByPredicate([Angle](const FEndBump& Bump) { return FMath::Abs(Bump.Angle - Angle) < 0.6f; }))
+				float PrevX = TipX;
+				float PrevZ = BeachTopZ;
+				for (int32 X = First; X != Last + Dir; X += Dir)
 				{
-					const float Width = float(Stream.FRandRange(MinWidth, MaxWidth));
-					const float Amount = float(Stream.FRandRange(MinAmount, MaxAmount));
-					Bumps.Add({ Angle, Width, Amount });
-					return;
+					const float PX = Grid.ColumnX(X, SizeX);
+					const float Dist = (PX - TipX) * Dir;
+					if (Dist < 0.f)
+					{
+						continue;
+					}
+					const float Cap = PrevZ + Slope * FMath::Abs(PX - PrevX);
+					const float Free = Profile[X] + Blend;
+					if (Dist > ClearLength && Cap >= Free)
+					{
+						break;
+					}
+					const float Z = FMath::Min(Cap, Free);
+					Lane[X] = FMath::Min(Lane[X], Z);
+					PrevX = PX;
+					PrevZ = Z;
+				}
+			};
+			int32 MidCol = 0;
+			while (MidCol + 1 < Grid.NumX && Grid.ColumnX(MidCol + 1, SizeX) <= MidX)
+			{
+				++MidCol;
+			}
+			Pass(0, MidCol, 1, BackTipX);
+			Pass(Grid.NumX - 1, FMath::Min(MidCol + 1, Grid.NumX - 1), -1, FrontTipX);
+			// Outside the tips and between the stretches the plain run-in still binds the lane.
+			for (int32 X = 0; X < Grid.NumX; ++X)
+			{
+				Lane[X] = FMath::Min(Lane[X], Envelope(Grid.ColumnX(X, SizeX)));
+			}
+		}
+
+		/** Polynomial smooth min with blend K: min(A, B) once they differ by K or more, never above it. */
+		static float SmoothMin(float A, float B, float K)
+		{
+			const float H = FMath::Clamp(0.5f + 0.5f * (B - A) / K, 0.f, 1.f);
+			return FMath::Lerp(B, A, H) - K * H * (1.f - H);
+		}
+
+		/**
+		 * The run-in ends on a lane profile taken before the envelope: the last X behind the middle and the first X past it
+		 * where the envelope binds (the profile within Blend of it, or above; the lane envelope once BuildLane ran). An end
+		 * that never binds is its tip X.
+		 */
+		FVector2D Ends(const FTerrainGrid& Grid, float SizeX, TConstArrayView<float> Profile) const
+		{
+			const float MidX = (BackTipX + FrontTipX) * 0.5f;
+			FVector2D Out(BackTipX, FrontTipX);
+			for (int32 X = 0; X < Grid.NumX; ++X)
+			{
+				const float PX = Grid.ColumnX(X, SizeX);
+				const float Env = Lane.IsValidIndex(X) ? Lane[X] : Envelope(PX);
+				if (PX < BackTipX || PX > FrontTipX || Profile[X] <= Env - Blend + 1.f)
+				{
+					continue;
+				}
+				if (PX <= MidX)
+				{
+					Out.X = FMath::Max(Out.X, PX);
+				}
+				else
+				{
+					Out.Y = FMath::Min(Out.Y, PX);
 				}
 			}
-		};
-		// Peninsulas point mostly along +X, so they stay inside the mesh; the bay may sit further round.
-		const int32 Peninsulas = Stream.RandRange(1, 2);
-		for (int32 Index = 0; Index < Peninsulas; ++Index)
-		{
-			Add(0.55f, 0.2f, 0.28f, 0.25f, 0.5f);
+			return Out;
 		}
-		Add(0.9f, 0.22f, 0.32f, -0.4f, -0.25f);
-		constexpr int32 Wobbles = 6;
-		for (int32 Index = 0; Index < Wobbles; ++Index)
-		{
-			const float Angle = float(Stream.FRandRange(-1.3f, 1.3f));
-			const float Width = float(Stream.FRandRange(0.12f, 0.2f));
-			const float Amount = float(Stream.FRandRange(0.06f, 0.14f)) * (Stream.FRand() < 0.5f ? -1.f : 1.f);
-			Bumps.Add({ Angle, Width, Amount });
-		}
-		return Bumps;
-	}
-
-	/**
-	 * Outline radius of the island's end at angle Psi (0 = along +X, +-pi/2 = the straight sides), in units of the land's
-	 * half-width: 1 plus the bumps, faded out toward the sides so the outline joins them without a kink.
-	 */
-	FEndBumps MakeStartBumps(int32 Seed)
-	{
-		return MakeEndBumps(static_cast<int32>(HashCombine(GetTypeHash(Seed), 0x57A27u)));
-	}
-
-	float EndRadius(TConstArrayView<FEndBump> Bumps, float Psi)
-	{
-		float Sum = 0.f;
-		for (const FEndBump& Bump : Bumps)
-		{
-			Sum += Bump.Amount * FMath::Exp(-0.5f * FMath::Square((Psi - Bump.Angle) / Bump.Width));
-		}
-		float Extra = FMath::Square(FMath::Cos(Psi)) * Sum;
-		if (Extra > 0.f)
-		{
-			// Never wider across Y than the land itself (radius * |sin Psi| <= 1), approached smoothly.
-			const float Room = 1.f / FMath::Max(FMath::Abs(FMath::Sin(Psi)), UE_KINDA_SMALL_NUMBER) - 1.f;
-			Extra = Room * FMath::Tanh(Extra / FMath::Max(Room, UE_KINDA_SMALL_NUMBER));
-		}
-		return 1.f + Extra;
-	}
-
-	/** Where a point sits against the land edge (bDefineLandWidth): how far past it, and the shore and beach widths there. */
-	struct FShorePoint
-	{
-		float Past = 0.f;
-		float Shore = 1.f;
-		float Beach = 0.f;
-		/** 0 up to EndX, eases to 1 over the end's base length: the land slopes down to the lane's lowest height with it. */
-		float Cap = 0.f;
 	};
 
 	/**
-	 * Up to EndX the land runs from CenterY - LandMinusY to CenterY + LandPlusY. Past EndX it ends in a half-ellipse around
-	 * the land's middle line, EndCapShare of the land's half-width long, with seeded peninsulas and a bay (EndRadius), so
-	 * the island's end is round and natural from above instead of cut square. Past is a distance from the outline (the
-	 * radius gap divided by its gradient), so the shore keeps its width around the bumps. In the end, the shore and beach
-	 * widths blend between the two sides, and the beach widens toward the tip (EndCapBeachWidth).
+	 * The island's shore as one function of the signed distance to its coastline and where along the coast it is
+	 * (HeliAce specs/<status>-island-coastline-rebuild REQ-3, REQ-4): the land eases down to the beach top by the distance,
+	 * then one even slope runs from the beach top through the waterline to ShelfEndDepth, then a short drop to the seabed.
+	 * The widths blend along the coast with the coastline's back/front shares, so the sides and the ends meet without a seam.
 	 */
-	FShorePoint LocateShore(const FTerrainCorridor& Corridor, TConstArrayView<FEndBump> Bumps, TConstArrayView<FEndBump> StartBumps,
-		float StartX, float EndX, float PX, float Offset)
+	struct FIslandShore
 	{
-		FShorePoint Point;
-		// HeliAce island-back-coast REQ-2: the island's start (before StartX) ends the same way, mirrored, with its own
-		// bumps and a much shorter cap (StartCapShare), so the land stops right behind the lane's start.
-		const bool bStart = PX < StartX;
-		const float DX = bStart ? StartX - PX : PX - EndX;
-		const float CapShare = bStart ? StartCapShare : EndCapShare;
-		if (bStart)
+		/** Narrowest beach (beach top to the drop's foot) on any coast, cm. */
+		static constexpr float MinBeachWidth = 1500.f;
+		/**
+		 * Beach at the back (start) and front (end) tips, cm (island-back-coast REQ-8: wide, so both ends sink slowly through
+		 * the visible shallows; the back's is shorter so its dry land stays close behind the lane's start).
+		 */
+		static constexpr float BackTipBeachWidth = 5500.f;
+		static constexpr float FrontTipBeachWidth = 7000.f;
+		/** How far inland from the coastline the land eases down to the beach top at both tips, cm (the old cap's length). */
+		static constexpr float TipInlandWidth = 4500.f;
+		/** Share of the beach that is the even slope down to ShelfEndDepth; the rest is the drop to the seabed. */
+		static constexpr float ShelfShare = 0.85f;
+		/** The even slope ends this deep, under opaque water (findings-2026-11-10 T28), cm. */
+		static constexpr float ShelfEndDepth = 250.f;
+		/** Past the sides' land edge the descent keeps today's width (finding #84: the shore minus its beach). */
+		static constexpr float MaxBeachShare = 0.75f;
+		/** Lower bound slack of the cheap nearest-vertex test (two half node diagonals plus half a vertex spacing), cm. */
+		static constexpr float CheapBoundSlack = 400.f;
+
+		FIslandCoastline Coast;
+		FCoastDistanceField Field;
+		float MidY = 0.f;
+		float PlusShareHalf = 1.f;
+		float BeachTopZ = 0.f;
+		float ShelfEndZ = 0.f;
+		float SeabedZ = 0.f;
+		float LowZ = 0.f;
+		/** The lane's run-in at both tips (REQ-5). */
+		FIslandRunIn RunIn;
+		/** Per side (-Y, +Y): beach width and the descent outside the land edge. */
+		float SideBeach[2] = { MinBeachWidth, MinBeachWidth };
+		float SideDescent[2] = { 0.f, 0.f };
+
+		bool IsValid() const { return Coast.IsValid() && Field.IsValid(); }
+
+		void Init(const FTerrainHeightParams& Params, const FTerrainCorridor& Corridor, float Low)
 		{
-			Bumps = StartBumps;
-		}
-		float SideShore = 0.f;
-		if (DX <= 0.f)
-		{
-			const bool bPlus = Offset >= 0.f;
-			Point.Past = FMath::Abs(Offset) - (bPlus ? Corridor.LandPlusY : Corridor.LandMinusY);
-			SideShore = bPlus ? Corridor.ShorePlusY : Corridor.ShoreMinusY;
-			Point.Beach = FMath::Max(bPlus ? Corridor.BeachWidthPlusY : Corridor.BeachWidthMinusY, MinBeachWidth);
-		}
-		else
-		{
+			Coast = FIslandCoastline::Build(Params, Corridor);
+			if (!Coast.IsValid())
+			{
+				return;
+			}
+			const FBox2D Bounds(FVector2D(-Params.SizeX * 0.5f, -Params.SizeY * 0.5f), FVector2D(Params.SizeX * 0.5f, Params.SizeY * 0.5f));
+			Field.Build(Coast, Bounds);
 			const float HalfLand = FMath::Max((Corridor.LandPlusY + Corridor.LandMinusY) * 0.5f, 1.f);
-			const FVector2D Scaled(DX / CapShare, Offset - (Corridor.LandPlusY - Corridor.LandMinusY) * 0.5f);
-			const float Radius = FMath::Max(float(Scaled.Size()), 1.f);
-			const float Psi = FMath::Atan2(float(Scaled.Y), float(Scaled.X));
-			constexpr float DPsi = 0.001f;
-			const float Outline = HalfLand * EndRadius(Bumps, Psi);
-			const float OutlineSlope = HalfLand * (EndRadius(Bumps, Psi + DPsi) - EndRadius(Bumps, Psi - DPsi)) / (2.f * DPsi);
-			// Gradient of Radius - Outline(Psi), back in unscaled X.
-			const FVector2D Gradient((Scaled.X / Radius + OutlineSlope * Scaled.Y / FMath::Square(Radius)) / CapShare,
-				Scaled.Y / Radius - OutlineSlope * Scaled.X / FMath::Square(Radius));
-			Point.Past = (Radius - Outline) / FMath::Max(float(Gradient.Size()), 0.1f);
-			const float PlusShare = 0.5f + 0.5f * float(Scaled.Y) / Radius;
-			Point.Cap = FMath::SmoothStep(0.f, 1.f, DX / (HalfLand * CapShare));
-			SideShore = FMath::Lerp(Corridor.ShoreMinusY, Corridor.ShorePlusY, PlusShare);
-			Point.Beach = FMath::Max3(FMath::Lerp(Corridor.BeachWidthMinusY, Corridor.BeachWidthPlusY, PlusShare), (bStart ? StartCapBeachWidth : EndCapBeachWidth) * Point.Cap,
-				MinBeachWidth);
+			MidY = Corridor.CenterY + (Corridor.LandPlusY - Corridor.LandMinusY) * 0.5f;
+			// The side widths switch from -Y to +Y across the middle 60 % of the land's width: only the tips ever see the blend.
+			PlusShareHalf = HalfLand * 0.6f;
+			BeachTopZ = Params.WaterLevel + Corridor.BeachHeight;
+			ShelfEndZ = Params.WaterLevel - FMath::Min(FMath::Max(ShelfEndDepth, Corridor.BeachHeight), Params.SeaDepth);
+			SeabedZ = Params.WaterLevel - Params.SeaDepth;
+			LowZ = Low;
+			RunIn.Init(Params, Corridor, Coast);
+			const float Beaches[2] = { Corridor.BeachWidthMinusY, Corridor.BeachWidthPlusY };
+			const float Shores[2] = { Corridor.ShoreMinusY, Corridor.ShorePlusY };
+			for (int32 Side = 0; Side < 2; ++Side)
+			{
+				SideBeach[Side] = FMath::Max(Beaches[Side], MinBeachWidth);
+				SideDescent[Side] = FMath::Max(FMath::Max(Shores[Side], SideBeach[Side] / MaxBeachShare) - SideBeach[Side], 0.f);
+			}
 		}
-		Point.Shore = FMath::Max3(SideShore, Point.Beach / MaxBeachShare, 1.f);
-		return Point;
-	}
 
-	/** Position across the shore beyond the corridor's land edges: 0 on land, 1 at the seabed (bDefineLandWidth). */
-	float ShoreT(const FTerrainHeightParams& Params, const FVector2D& NoiseOffset, const FShorePoint& Point, float PX, float PY)
-	{
-		if (Point.Past <= 0.f)
+		/** Widths at a coast point: where the descent ends seaward of the coastline (Out), its length (Inland), the beach. */
+		void Widths(float BackShare, float FrontShare, float PY, float& OutOut, float& OutInland, float& OutBeach) const
 		{
-			return 0.f;
+			const float Plus = FMath::SmoothStep(0.f, 1.f, 0.5f + 0.5f * (PY - MidY) / PlusShareHalf);
+			const float Descent = FMath::Lerp(SideDescent[0], SideDescent[1], Plus);
+			const float Side = FMath::Lerp(SideBeach[0], SideBeach[1], Plus);
+			const float Tip = FMath::Clamp(FMath::Max(BackShare, FrontShare), 0.f, 1.f);
+			// Sides: the descent runs outside the land edge as before (Out = Descent). Tips: it moves inside the coastline
+			// over TipInlandWidth, so the coastline is where the beach starts (Out = 0) and the dry land ends right there.
+			OutOut = (1.f - Tip) * Descent;
+			OutInland = FMath::Max(FMath::Lerp(Descent, TipInlandWidth, Tip), 1.f);
+			OutBeach = FMath::Max(Side + (BackTipBeachWidth - Side) * BackShare + (FrontTipBeachWidth - Side) * FrontShare, MinBeachWidth);
 		}
-		// Coastline noise only moves the drop within the shore, never into the land.
-		const float Coast = FMath::PerlinNoise2D(FVector2D(PX + Params.NoiseOriginX, PY + Params.NoiseOriginY) * (Params.NoiseScale * 3.f) - NoiseOffset) * 0.5f + 0.5f;
-		return FMath::Clamp(Point.Past / Point.Shore * (1.f + Params.CoastlineNoise * Coast), 0.f, 1.f);
-	}
 
-	/**
-	 * Shore height at ShoreT T, from the land height Land: a descent to the beach, then a gentle shelf through the waterline
-	 * (from BeachHeight above it to ShelfEndDepth below), then the drop to the seabed.
-	 */
-	float ShoreHeight(const FTerrainHeightParams& Params, const FTerrainCorridor& Corridor, const FShorePoint& Point, float T, float Land)
-	{
-		const float Seabed = Params.WaterLevel - Params.SeaDepth;
-		const float Beach = FMath::Clamp(Point.Beach / Point.Shore, 0.f, 0.9f);
-		if (Beach <= 0.f)
+		/** Height at signed distance D (> 0 on land) from the land height Land. */
+		float Height(float D, float Out, float Inland, float Beach, float Land) const
 		{
-			return FMath::Lerp(Land, Seabed, FMath::SmoothStep(0.f, 1.f, T));
+			const float T = (D + Out) / Inland;
+			if (T >= 1.f)
+			{
+				return Land;
+			}
+			if (T > 0.f)
+			{
+				return FMath::Lerp(BeachTopZ, Land, FMath::SmoothStep(0.f, 1.f, T));
+			}
+			// D8 everywhere: one even slope from the beach top down past the depth where the water turns opaque.
+			const float Sea = -(D + Out);
+			const float Shelf = Beach * ShelfShare;
+			if (Sea < Shelf)
+			{
+				return FMath::Lerp(BeachTopZ, ShelfEndZ, Sea / Shelf);
+			}
+			const float Drop = Beach - Shelf;
+			return Sea < Beach ? FMath::Lerp(ShelfEndZ, SeabedZ, FMath::SmoothStep(0.f, 1.f, (Sea - Shelf) / Drop)) : SeabedZ;
 		}
-		const float BeachZ = Params.WaterLevel + Corridor.BeachHeight;
-		const float DescentEnd = 1.f - Beach;
-		if (T < DescentEnd)
+
+		/** Where a point sits against the coast: signed distance (> 0 on land) and the widths there. */
+		struct FCoastPoint
 		{
-			return FMath::Lerp(Land, BeachZ, FMath::SmoothStep(0.f, 1.f, T / DescentEnd));
-		}
-		// The shelf: from BeachZ down to the waterline over 35 % of the beach, then on down to ShelfEndDepth over the next
-		// 50 %, then the drop to the seabed. HeliAce findings-2026-11-10 T28: the shelf used to end BeachHeight (80 cm)
-		// below the water, right where the island water turns opaque (ShoreFadeDepth 80 cm), so the drop's corner showed
-		// through the clear shallows as a triangle-shaped edge. Ending the shelf deeper keeps that corner under opaque water.
-		// At the island's ends (Point.Cap, HeliAce island-back-coast REQ-8, user 2026-11-30) what the player sees has to be
-		// smooth: from the beach top down past the depth where the water turns opaque. There the beach and the shelf become
-		// one straight, even slope (the waterline share matches both slopes) over the end's wide beach, ~3 deg (~5 with the
-		// coastline noise) across many grid cells. The drop past ShelfEndZ may be steep: it lies under opaque water.
-		constexpr float ShelfEndDepth = 250.f;
-		const float ShelfEndZ = Params.WaterLevel - FMath::Min(FMath::Max(ShelfEndDepth, Corridor.BeachHeight), Params.SeaDepth);
-		constexpr float ShelfShare = 0.85f;
-		const float EvenWaterlineShare = ShelfShare * Corridor.BeachHeight / FMath::Max(BeachZ - ShelfEndZ, 1.f);
-		const float WaterlineShare = FMath::Lerp(0.35f, EvenWaterlineShare, Point.Cap);
-		const float U = (T - DescentEnd) / Beach;
-		if (U < WaterlineShare)
+			float D = 0.f;
+			float Out = 0.f;
+			float Inland = 1.f;
+			float Beach = MinBeachWidth;
+			/** Tip share there: 0 on the sides, 1 at a tip. */
+			float Tip = 0.f;
+		};
+
+		/**
+		 * Exact distances only near the coast: a cheap lower bound from the raster's nearest vertex skips the search where
+		 * the point is surely full land or seabed (then D is that bound, past every reach, with its sign).
+		 */
+		FCoastPoint Locate(float PX, float PY) const
 		{
-			return FMath::Lerp(BeachZ, Params.WaterLevel, U / WaterlineShare);
+			FCoastPoint Point;
+			const FVector2D P(PX, PY);
+			const FVector2D Local = (P - Field.Origin) / Field.Cell;
+			const int32 NX = FMath::Clamp(FMath::RoundToInt(Local.X), 0, Field.NumX - 1);
+			const int32 NY = FMath::Clamp(FMath::RoundToInt(Local.Y), 0, Field.NumY - 1);
+			const int32 Vertex = Field.Feature[NY * Field.NumX + NX];
+			const FVector2D ToP = P - Coast.Points[Vertex];
+			const float Bound = float(ToP.Size()) - CheapBoundSlack;
+			if (Bound > 0.f)
+			{
+				// Widest reach at shares up to 0.2 above this vertex's (shares change by at most ~0.03 per vertex).
+				const float Back = FMath::Min(Coast.BackShares[Vertex] + 0.2f, 1.f);
+				const float Front = FMath::Min(Coast.FrontShares[Vertex] + 0.2f, 1.f);
+				const bool bSea = FVector2D::DotProduct(ToP, Coast.Normals[Vertex]) > 0.f;
+				const float Reach = bSea
+					? FMath::Max(SideDescent[0], SideDescent[1]) + FMath::Max3(FMath::Max(SideBeach[0], SideBeach[1]), BackTipBeachWidth * Back, FrontTipBeachWidth * Front)
+					: TipInlandWidth * FMath::Max(Back, Front);
+				if (Bound > Reach)
+				{
+					Point.D = bSea ? -Bound : Bound;
+					return Point;
+				}
+			}
+			float Back = 0.f;
+			float Front = 0.f;
+			Point.D = Field.Sample(Coast, P, &Back, &Front);
+			Widths(Back, Front, PY, Point.Out, Point.Inland, Point.Beach);
+			Point.Tip = FMath::Clamp(FMath::Max(Back, Front), 0.f, 1.f);
+			return Point;
 		}
-		return U < ShelfShare
-			? FMath::Lerp(Params.WaterLevel, ShelfEndZ, (U - WaterlineShare) / (ShelfShare - WaterlineShare))
-			: FMath::Lerp(ShelfEndZ, Seabed, FMath::SmoothStep(0.f, 1.f, (U - ShelfShare) / (1.f - ShelfShare)));
-	}
+
+		/**
+		 * The lane centre's coast point: at the tips the lane skips the inland ease, since the run-in (FIslandRunIn) already
+		 * brings it down to the beach top at 8 degrees; an ease on top of it would steepen the run-in (REQ-5, REQ-6).
+		 */
+		FCoastPoint LaneCentre(float PX, float CenterY) const
+		{
+			FCoastPoint Point = Locate(PX, CenterY);
+			Point.Inland = FMath::Max(FMath::Lerp(Point.Inland, 1.f, Point.Tip), 1.f);
+			return Point;
+		}
+
+		/**
+		 * Shaped height at (PX, PY) from the land height H. In the lane (LaneWeight 1) the shore uses the lane centre's
+		 * point (Centre), so the lane stays level across where the land eases down to a round tip.
+		 */
+		float Shape(float PX, float PY, float H, const FCoastPoint& Centre, float LaneWeight) const
+		{
+			const float Land = FMath::Max(H, LowZ);
+			FCoastPoint Point = LaneWeight < 1.f ? Locate(PX, PY) : Centre;
+			if (LaneWeight > 0.f && LaneWeight < 1.f)
+			{
+				Point.D = FMath::Lerp(Point.D, Centre.D, LaneWeight);
+				Point.Out = FMath::Lerp(Point.Out, Centre.Out, LaneWeight);
+				Point.Inland = FMath::Lerp(Point.Inland, Centre.Inland, LaneWeight);
+				Point.Beach = FMath::Lerp(Point.Beach, Centre.Beach, LaneWeight);
+			}
+			return Height(Point.D, Point.Out, Point.Inland, Point.Beach, Land);
+		}
+	};
 
 	/** One-sided height cap: at or below Profile + CapClearance on the capped side, blended in by Weight. */
 	void ApplySideCap(const FTerrainCorridor& Corridor, float ProfileH, float Offset, float CapDir, float CapLength, float Weight, float& H)
@@ -467,18 +568,6 @@ namespace
 			const float CapWeight = Weight * FalloffWeight(Along, CapLength, Corridor.CapFalloff);
 			H = FMath::Lerp(H, FMath::Min(H, ProfileH + Corridor.CapClearance), CapWeight);
 		}
-	}
-
-	/** bDefineLandWidth: dry land never below the corridor's lowest height; past the edges, down to the seabed. */
-	void ApplyLandWidth(const FTerrainHeightParams& Params, const FVector2D& NoiseOffset, const FTerrainCorridor& Corridor,
-		TConstArrayView<FEndBump> Bumps, TConstArrayView<FEndBump> StartBumps, float Low, float StartX, float EndX, float PX, float PY,
-		float Offset, float Weight, float& H)
-	{
-		const FShorePoint Point = LocateShore(Corridor, Bumps, StartBumps, StartX, EndX, PX, Offset);
-		// The island's end slopes down to the lane's lowest height, so it meets the sea on a beach, not a cliff.
-		const float Land = FMath::Lerp(FMath::Max(H, Low), Low, Point.Cap);
-		const float Shaped = ShoreHeight(Params, Corridor, Point, ShoreT(Params, NoiseOffset, Point, PX, PY), Land);
-		H = FMath::Lerp(H, Shaped, Weight);
 	}
 
 	/**
@@ -769,7 +858,6 @@ namespace
 		TArray<float> Smooth;
 		BuildCorridorProfile(Params, NoiseOffset, Grid, Corridor, Profile, &Smooth);
 		const bool bFarCliffMerge = !Corridor.Cliffs.IsEmpty();
-		TArray<float> RowProfile;
 
 		const float HalfY = Params.SizeY * 0.5f;
 		const float StartX = FMath::Min(Corridor.StartX, Corridor.EndX);
@@ -780,31 +868,53 @@ namespace
 		const float CapLength = FMath::Abs(Corridor.CapToY - Corridor.CapFromY);
 		const bool bFollow = Corridor.BankMode == ETerrainCorridorBankMode::FollowProfile;
 		const bool bLandWidth = Corridor.bDefineLandWidth && Params.Type == ETerrainType::Island;
-		const FEndBumps EndBumps = bLandWidth ? MakeEndBumps(Params.Seed) : FEndBumps();
-		// The island's start gets its own seeded outline (HeliAce island-back-coast REQ-2), not a mirror of the end's.
-		const FEndBumps StartBumps = bLandWidth ? MakeStartBumps(Params.Seed) : FEndBumps();
-		const float StartCapBase = bLandWidth ? FTerrainHeightField::IslandStartCapEndX(Corridor, Params.Seed) : StartX;
-		TArray<float> Column;
-
-		for (int32 X = 0; X < Grid.NumX; ++X)
+		// The island's coast (HeliAce island-coastline-rebuild): one outline, its distance field and one shore profile.
+		FIslandShore Shore;
+		if (bLandWidth)
 		{
+			Shore.Init(Params, Corridor, Low);
+			if (Shore.IsValid())
+			{
+				Shore.RunIn.BuildLane(Grid, Params.SizeX, Profile);
+			}
+		}
+		const bool bShore = Shore.IsValid();
+
+		// Columns in parallel (HeliAce island-coastline-rebuild T11): a column reads the profiles and writes only its own
+		// cells; the shore and run-in are read-only here.
+		ParallelFor(Grid.NumX, [&](int32 X)
+		{
+			TArray<float> RowProfile;
+			TArray<float> Column;
 			const float PX = Grid.ColumnX(X, Params.SizeX);
 			const float OutsideX = FMath::Max3(StartX - PX, PX - EndX, 0.f);
-			// A land-width corridor shapes its island's ends itself (LocateShore), so it stays in full force past EndX and,
+			// A land-width corridor shapes its island's ends itself (its coastline), so it stays in full force past EndX and,
 			// since HeliAce island-back-coast, before StartX.
 			const float WeightX = bLandWidth && (PX > EndX || PX < StartX) ? 1.f : FalloffWeight(OutsideX, 0.f, Corridor.Falloff);
 			if (WeightX <= 0.f)
 			{
-				continue;
+				return;
 			}
 
+			// The shore at the lane centre: the lane takes its distance and widths, so it stays level across.
+			const FIslandShore::FCoastPoint ShoreCentre = bShore ? Shore.LaneCentre(PX, Corridor.CenterY) : FIslandShore::FCoastPoint();
+
 			// The profile per row: the lane's own, or on far rows the smooth part plus the widened steps.
+			const float RunInZ = bShore ? Shore.RunIn.Envelope(PX) : 0.f;
+			const float LaneRunInZ = bShore ? Shore.RunIn.Lane[X] : 0.f;
 			RowProfile.SetNumUninitialized(Grid.NumY);
 			for (int32 Y = 0; Y < Grid.NumY; ++Y)
 			{
 				const float PY = Grid.RowY(Y, HalfY * 2.f);
 				const float W = bFarCliffMerge ? FarCliffBlendWeight(Corridor, PY) : 0.f;
 				RowProfile[Y] = W > 0.f ? Smooth[X] + FarCliffStepAt(Corridor, PX, PY, W) : Profile[X];
+				if (bShore)
+				{
+					// The run-in (REQ-5): lane and far rows alike start at beach height at both tips.
+					// The lane rows also keep the clear start (REQ-6); far rows blend over to the plain run-in.
+					const float RowRunInZ = W > 0.f ? FMath::Lerp(LaneRunInZ, RunInZ, W) : LaneRunInZ;
+					RowProfile[Y] = FIslandRunIn::SmoothMin(RowProfile[Y], RowRunInZ, FIslandRunIn::Blend);
+				}
 			}
 
 			if (bFollow)
@@ -844,22 +954,22 @@ namespace
 					const float Weight = WeightX * FalloffWeight(FMath::Abs(Offset), Corridor.HalfWidth, Corridor.Falloff);
 					H = FMath::Lerp(H, RowProfile[Y], Weight);
 					ApplySideCap(Corridor, RowProfile[Y], Offset, CapDir, CapLength, WeightX, H);
-					if (bLandWidth)
+					if (bShore)
 					{
-						ApplyLandWidth(Params, NoiseOffset, Corridor, EndBumps, StartBumps, Low, StartCapBase, EndX, PX, PY, Offset, WeightX, H);
+						H = FMath::Lerp(H, Shore.Shape(PX, PY, H, ShoreCentre, FalloffWeight(FMath::Abs(Offset), Corridor.HalfWidth, Corridor.Falloff)), WeightX);
 					}
 					continue;
 				}
 
 				float Shaped = Column[Y];
 				ApplySideCap(Corridor, RowProfile[Y], Offset, CapDir, CapLength, 1.f, Shaped);
-				if (bLandWidth)
+				if (bShore)
 				{
-					ApplyLandWidth(Params, NoiseOffset, Corridor, EndBumps, StartBumps, Low, StartCapBase, EndX, PX, PY, Offset, 1.f, Shaped);
+					Shaped = Shore.Shape(PX, PY, Shaped, ShoreCentre, FalloffWeight(FMath::Abs(Offset), Corridor.HalfWidth, Corridor.Falloff));
 				}
 				H = FMath::Lerp(H, Shaped, WeightX);
 			}
-		}
+		});
 	}
 }
 
@@ -1090,13 +1200,14 @@ void FTerrainHeightField::Build(const FTerrainHeightParams& Params, const FTerra
 	const bool bApplyMask = Params.Type == ETerrainType::Island;
 
 	OutHeights.SetNumUninitialized(Grid.NumX * Grid.NumY);
-	for (int32 Y = 0; Y < Grid.NumY; ++Y)
+	// Rows in parallel (HeliAce island-coastline-rebuild T11): every cell is a pure function of its position.
+	ParallelFor(Grid.NumY, [&](int32 Y)
 	{
 		for (int32 X = 0; X < Grid.NumX; ++X)
 		{
 			OutHeights[Y * Grid.NumX + X] = SampleBase(Params, NoiseOffset, Grid.ColumnX(X, Params.SizeX), Grid.RowY(Y, Params.SizeY), bApplyMask);
 		}
-	}
+	});
 
 	for (const FTerrainCorridor& Corridor : Params.Corridors)
 	{
@@ -1142,7 +1253,8 @@ void FTerrainHeightField::ComputeOcclusion(const TArray<float>& Heights, const F
 		}
 	}
 
-	for (int32 Y = 0; Y < Grid.NumY; ++Y)
+	// Rows in parallel (HeliAce island-coastline-rebuild T11): reads Heights, writes only its own row.
+	ParallelFor(Grid.NumY, [&](int32 Y)
 	{
 		for (int32 X = 0; X < Grid.NumX; ++X)
 		{
@@ -1156,7 +1268,7 @@ void FTerrainHeightField::ComputeOcclusion(const TArray<float>& Heights, const F
 			const int32 Index = Y * Grid.NumX + X;
 			OutOcclusion[Index] = FMath::Clamp((Sum / UE_ARRAY_COUNT(Offsets) - Heights[Index]) / Depth, 0.f, 1.f);
 		}
-	}
+	});
 }
 
 TArray<float> FTerrainHeightField::CliffColumnXs(TConstArrayView<FTerrainCorridor> Corridors)
@@ -1237,6 +1349,33 @@ FVector2D FTerrainHeightField::CliffZone(const FTerrainCorridor& Corridor, const
 	const float A = Layout.ToX(Layout.Us[0]);
 	const float B = Layout.ToX(Layout.Us.Last());
 	return FVector2D(FMath::Min(A, B), FMath::Max(A, B));
+}
+
+FIslandCoastInfo FTerrainHeightField::IslandCoastInfo(const FTerrainHeightParams& Params, const FTerrainCorridor& Corridor,
+	const FTerrainGrid& Grid)
+{
+	FIslandCoastInfo Info;
+	if (Params.Type != ETerrainType::Island || !Corridor.bDefineLandWidth || Grid.NumX < 2)
+	{
+		return Info;
+	}
+	const FIslandCoastline Coast = FIslandCoastline::Build(Params, Corridor);
+	if (!Coast.IsValid())
+	{
+		return Info;
+	}
+	FIslandRunIn RunIn;
+	RunIn.Init(Params, Corridor, Coast);
+	TArray<float> Profile;
+	BuildCorridorProfile(Params, MakeNoiseOffset(Params.Seed), Grid, Corridor, Profile);
+	RunIn.BuildLane(Grid, Params.SizeX, Profile);
+	const FVector2D Ends = RunIn.Ends(Grid, Params.SizeX, Profile);
+	Info.bValid = true;
+	Info.BackTipX = RunIn.BackTipX;
+	Info.FrontTipX = RunIn.FrontTipX;
+	Info.RunInEndX = Ends.X;
+	Info.RunInStartX = Ends.Y;
+	return Info;
 }
 
 float FTerrainHeightField::IslandStartCapEndX(const FTerrainCorridor& Corridor, int32 Seed)

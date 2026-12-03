@@ -237,6 +237,13 @@ public:
 	 */
 	void GenerateGround();
 
+	/**
+	 * GenerateGround() on heights the caller already built with FTerrainHeightField::Build(MakeHeightParams(), MakeGrid())
+	 * (HeliAce's seed check, island-coastline-rebuild T11), so the height field isn't built twice. Heights of the wrong
+	 * size are ignored and the field is built as usual.
+	 */
+	void GenerateGround(TArray<float>&& PrebuiltHeights);
+
 	/** True once the ground can be traced against: its collision is cooked (or there is no ground to wait for). */
 	bool HasGroundCollision() const;
 
@@ -297,7 +304,7 @@ protected:
 
 private:
 	/** bUpdateDarkness = false when the caller updates the ground darkness itself right after (Generate). */
-	void BuildGroundMesh(bool bUpdateDarkness = true);
+	void BuildGroundMesh(bool bUpdateDarkness = true, TArray<float>* PrebuiltHeights = nullptr);
 	void UpdateWater();
 	void ClearDecorations();
 

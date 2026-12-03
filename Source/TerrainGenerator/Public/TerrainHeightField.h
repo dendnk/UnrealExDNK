@@ -112,6 +112,22 @@ struct TERRAINGENERATOR_API FTerrainGrid
 	void ThinRows(float FineFromY, float FineToY, int32 Every, float SizeY, TConstArrayView<float> KeepYs = {});
 };
 
+/**
+ * Where an island land-width corridor's coast and lane run-in sit on its centre line, local X (HeliAce
+ * island-coastline-rebuild REQ-5, REQ-8). The lane rules hold from RunInEndX to RunInStartX; outside that the lane runs
+ * in from beach height at the tips at no more than 8 degrees.
+ */
+struct FIslandCoastInfo
+{
+	bool bValid = false;
+	/** Where the coastline crosses the centre line behind and past the lane. */
+	float BackTipX = 0.f;
+	float FrontTipX = 0.f;
+	/** Where the back run-in ends and the front one starts: the lane follows its own profile in between. */
+	float RunInEndX = 0.f;
+	float RunInStartX = 0.f;
+};
+
 /** Pure height maths: no world, no components, so it can be tested headless. */
 struct TERRAINGENERATOR_API FTerrainHeightField
 {
@@ -199,6 +215,12 @@ struct TERRAINGENERATOR_API FTerrainHeightField
 	 * island-back-coast REQ-2). Before it the land narrows to the shore, which meets the centre line at StartX.
 	 */
 	static float IslandStartCapEndX(const FTerrainCorridor& Corridor, int32 Seed);
+
+	/**
+	 * The coast and run-in of an island land-width corridor on Grid (the grid its heights are built on); bValid false for
+	 * anything else. Builds the coastline and the lane profile: about a millisecond.
+	 */
+	static FIslandCoastInfo IslandCoastInfo(const FTerrainHeightParams& Params, const FTerrainCorridor& Corridor, const FTerrainGrid& Grid);
 
 	/** Darkens a soft round patch: InOutDarkness[v] = max(itself, Strength * (1 - d / Radius)^2) for vertices within Radius of Center. */
 	static void AddContactDarkening(const FTerrainGrid& Grid, float SizeX, float SizeY, const FVector2D& Center, float Radius, float Strength,
