@@ -105,8 +105,10 @@ namespace
 	 * set), clamped (or with bRemapToRange, rescaled from its own min..max over StartX..EndX) to the corridor's range,
 	 * then slope-limited. With RemapPasses > 1, rescale and limit again to win back the span the limit took. With
 	 * SlopeFitShare, each rescale is followed by a uniform lowering that keeps the hills' shape (FitProfileSlope).
-	 * Cliffs: the smooth profile is shaped inside the range shrunk by the cliffs' cumulative step envelope, level across
-	 * each face, then the steps are added, so the result stays in range and every face has its cliff's exact rise.
+	 * Cliffs (terrain-profile-features T15b): the smooth profile is first shaped exactly as without them, then per column
+	 * held inside the range minus that column's step (raised under a drop, lowered under a rise, slope-limited outward)
+	 * and made level across each face, then the steps are added. So the result stays in range, every face has its cliff's
+	 * exact rise, and away from the features the profile (and with it the run-ins) is the one without features.
 	 */
 	void BuildCorridorProfile(const FTerrainHeightParams& Params, const FVector2D& NoiseOffset, const FTerrainGrid& Grid,
 		const FTerrainCorridor& Corridor, TArray<float>& OutProfile, TArray<float>* OutSmooth = nullptr)
@@ -160,20 +162,7 @@ namespace
 				}
 			}
 		}
-		float StepsMin = 0.f;
-		float StepsMax = 0.f;
-		for (const float S : Steps)
-		{
-			StepsMin = FMath::Min(StepsMin, S);
-			StepsMax = FMath::Max(StepsMax, S);
-		}
-		float SmoothLow = Low - StepsMin;
-		float SmoothHigh = High - StepsMax;
-		if (SmoothHigh < SmoothLow)
-		{
-			// Steps taller than the range: the smooth part goes flat in the middle of what is left.
-			SmoothLow = SmoothHigh = (SmoothLow + SmoothHigh) * 0.5f;
-		}
+		const TBitArray<> NoFaces(false, Grid.NumX);
 
 		const float MaxSlope = FMath::Tan(FMath::DegreesToRadians(FMath::Clamp(Corridor.MaxSlopeDeg, 0.f, 89.f)));
 		// The fine end starts past the lane, so every step over StartX..EndX is StepX long.
@@ -183,17 +172,44 @@ namespace
 		{
 			if (Corridor.bRemapToRange)
 			{
-				RemapProfile(Grid, HalfX, StartX, EndX, SmoothLow, SmoothHigh, OutProfile);
+				RemapProfile(Grid, HalfX, StartX, EndX, Low, High, OutProfile);
 				if (Corridor.SlopeFitShare > 0.f)
 				{
-					FitProfileSlope(Grid, HalfX, StartX, EndX, SmoothLow, MaxStep, Corridor.SlopeFitShare, Faces, OutProfile);
+					FitProfileSlope(Grid, HalfX, StartX, EndX, Low, MaxStep, Corridor.SlopeFitShare, NoFaces, OutProfile);
 				}
 			}
 			for (float& H : OutProfile)
 			{
-				H = FMath::Clamp(H, SmoothLow, SmoothHigh);
+				H = FMath::Clamp(H, Low, High);
 			}
-			LimitProfileSlope(Grid, MaxSlope, Faces, OutProfile);
+			LimitProfileSlope(Grid, MaxSlope, NoFaces, OutProfile);
+		}
+
+		if (!Corridor.Cliffs.IsEmpty())
+		{
+			auto Length = [&](int32 X) { return Faces[X] ? 0.f : Grid.StepAfter(X); };
+			for (int32 Pass = 0; Pass < 4; ++Pass)
+			{
+				// Raise under drops (floor Low - step), spread outward at MaxSlope ...
+				for (int32 X = 0; X < Grid.NumX; ++X)
+				{
+					OutProfile[X] = FMath::Max(OutProfile[X], Low - Steps[X]);
+				}
+				for (int32 X = 1; X < Grid.NumX; ++X)
+				{
+					OutProfile[X] = FMath::Max(OutProfile[X], OutProfile[X - 1] - MaxSlope * Length(X - 1));
+				}
+				for (int32 X = Grid.NumX - 2; X >= 0; --X)
+				{
+					OutProfile[X] = FMath::Max(OutProfile[X], OutProfile[X + 1] - MaxSlope * Length(X));
+				}
+				// ... then lower under rises (ceiling High - step); level across the faces.
+				for (int32 X = 0; X < Grid.NumX; ++X)
+				{
+					OutProfile[X] = FMath::Min(OutProfile[X], High - Steps[X]);
+				}
+				LimitProfileSlope(Grid, MaxSlope, Faces, OutProfile);
+			}
 		}
 
 		if (OutSmooth != nullptr)
@@ -316,7 +332,10 @@ namespace
 					const float Z = FMath::Min(Cap, Free);
 					Lane[X] = FMath::Min(Lane[X], Z);
 					PrevX = PX;
-					PrevZ = Z;
+					// The next cap climbs from the ground the rows get (the smooth min), not from the envelope: from the
+					// envelope, Blend above the profile, the first capped column rose Blend plus SlopeDeg in one cell
+					// (10.9 deg per 10 m cell, terrain-profile-features T15d).
+					PrevZ = SmoothMin(Profile[X], Z, Blend);
 				}
 			};
 			int32 MidCol = 0;
@@ -595,6 +614,12 @@ namespace
 	/** Over this height above the water the shaping fades in, cm: the cliff runs into the sea without a ragged seabed. */
 	constexpr float CliffWaterFade = 150.f;
 
+	/** This cliff's roughness: the corridor's CliffRoughness times the cliff's RoughnessScale (terrain-profile-features). */
+	float CliffRoughnessOf(const FTerrainCorridor& Corridor, const FTerrainCliff& Cliff)
+	{
+		return FMath::Clamp(Corridor.CliffRoughness, 0.f, 1.f) * FMath::Clamp(Cliff.RoughnessScale, 0.f, 1.f);
+	}
+
 	/** A cliff's zone columns and orientation. */
 	struct FCliffZoneLayout
 	{
@@ -629,12 +654,16 @@ namespace
 		Layout.Dir = Cliff.Rise <= 0.f ? 1.f : -1.f;
 		Layout.TopX = Layout.Dir > 0.f ? Cliff.StartX : Cliff.EndX();
 		Layout.Seed = HashCombine(HashCombine(GetTypeHash(Cliff.StartX), GetTypeHash(Cliff.Run)), GetTypeHash(Cliff.Rise));
-		const bool bRough = Corridor.CliffRoughness > 0.f;
-		if (bRough && Corridor.CliffLipDepth > 0.f)
+		const bool bRough = CliffRoughnessOf(Corridor, Cliff) > 0.f;
+		// The lip and toe shrink with the cliff's RoughnessScale (terraces and pits: steps too close for full ones).
+		const float ZoneScale = FMath::Clamp(Cliff.RoughnessScale, 0.f, 1.f);
+		const float LipDepth = Corridor.CliffLipDepth * ZoneScale;
+		const float ToeDepth = Corridor.CliffToeDepth * ZoneScale;
+		if (bRough && LipDepth > 0.f)
 		{
-			Layout.LipDepth = Corridor.CliffLipDepth;
-			Layout.Us.Add(-Corridor.CliffLipDepth);
-			Layout.Us.Add(-Corridor.CliffLipDepth * 0.5f);
+			Layout.LipDepth = LipDepth;
+			Layout.Us.Add(-LipDepth);
+			Layout.Us.Add(-LipDepth * 0.5f);
 		}
 		Layout.TopIndex = Layout.Us.Add(0.f);
 		if (bRough)
@@ -648,14 +677,14 @@ namespace
 			}
 		}
 		Layout.BottomIndex = Layout.Us.Add(Layout.Run);
-		if (bRough && Corridor.CliffToeDepth > 0.f)
+		if (bRough && ToeDepth > 0.f)
 		{
-			Layout.ToeDepth = Corridor.CliffToeDepth;
+			Layout.ToeDepth = ToeDepth;
 			for (const float Share : CliffToeColumnShares)
 			{
-				Layout.Us.Add(Layout.Run + Corridor.CliffToeDepth * Share);
+				Layout.Us.Add(Layout.Run + ToeDepth * Share);
 			}
-			Layout.Us.Add(Layout.Run + Corridor.CliffToeDepth);
+			Layout.Us.Add(Layout.Run + ToeDepth);
 		}
 		return Layout;
 	}
@@ -722,8 +751,7 @@ namespace
 	 */
 	void ApplyCliffRoughness(const FTerrainHeightParams& Params, const FTerrainGrid& Grid, const FTerrainCorridor& Corridor, TArray<float>& Heights)
 	{
-		const float Roughness = FMath::Clamp(Corridor.CliffRoughness, 0.f, 1.f);
-		if (Roughness <= 0.f)
+		if (FMath::Clamp(Corridor.CliffRoughness, 0.f, 1.f) <= 0.f)
 		{
 			return;
 		}
@@ -731,8 +759,9 @@ namespace
 		const float FacetMax = FMath::Tan(FMath::DegreesToRadians(CliffFacetMaxDeg));
 		for (const FTerrainCliff& Cliff : Corridor.Cliffs)
 		{
+			const float Roughness = CliffRoughnessOf(Corridor, Cliff);
 			const FCliffZoneLayout Layout = MakeCliffZoneLayout(Corridor, Cliff);
-			if (Layout.Drop <= 1.f)
+			if (Roughness <= 0.f || Layout.Drop <= 1.f)
 			{
 				continue;
 			}
@@ -851,6 +880,77 @@ namespace
 		}
 	}
 
+	/** Steepest side of a spire, degrees: as steep as a cliff facet gets (CliffFacetMaxDeg). */
+	constexpr float SpireMaxSideDeg = 85.f;
+
+	/**
+	 * terrain-profile-features: every spire's bump added on top of the ground as built. Flat top out to TopRadius, then a
+	 * smoothstep down to the ground at BaseRadius (along Y both radii are scaled by YSquash). The height is capped so the
+	 * steepest side stays at SpireMaxSideDeg; the footprint (MinX..MaxX) never changes.
+	 */
+	void ApplySpires(const FTerrainHeightParams& Params, const FTerrainGrid& Grid, const FTerrainCorridor& Corridor, TArray<float>& Heights)
+	{
+		for (const FTerrainSpire& Spire : Corridor.Spires)
+		{
+			const float Base = FMath::Max(Spire.BaseRadius, 100.f);
+			const float Top = FMath::Clamp(Spire.TopRadius, 0.f, Base - 50.f);
+			// Smoothstep's steepest point is 1.5x its mean slope over Base - Top.
+			const float Height = FMath::Min(Spire.Height, (Base - Top) * FMath::Tan(FMath::DegreesToRadians(SpireMaxSideDeg)) / 1.5f);
+			if (Height <= 0.f)
+			{
+				continue;
+			}
+			const float Squash = FMath::Max(Spire.YSquash, 0.25f);
+			const int32 X0 = FMath::FloorToInt(Grid.ColumnAt(Spire.X - Base, Params.SizeX));
+			const int32 X1 = FMath::CeilToInt(Grid.ColumnAt(Spire.X + Base, Params.SizeX));
+			const int32 Y0 = FMath::FloorToInt(Grid.RowAt(Corridor.CenterY - Base * Squash, Params.SizeY));
+			const int32 Y1 = FMath::CeilToInt(Grid.RowAt(Corridor.CenterY + Base * Squash, Params.SizeY));
+			for (int32 Y = Y0; Y <= Y1; ++Y)
+			{
+				const float DY = (Grid.RowY(Y, Params.SizeY) - Corridor.CenterY) / Squash;
+				for (int32 X = X0; X <= X1; ++X)
+				{
+					const float D = FMath::Sqrt(FMath::Square(Grid.ColumnX(X, Params.SizeX) - Spire.X) + FMath::Square(DY));
+					if (D < Base)
+					{
+						const float T = FMath::Clamp((D - Top) / (Base - Top), 0.f, 1.f);
+						Heights[Y * Grid.NumX + X] += Height * (1.f - FMath::SmoothStep(0.f, 1.f, T));
+					}
+				}
+			}
+		}
+	}
+
+	/**
+	 * terrain-profile-features: every water gap carved across the whole width, after the coast: open water at
+	 * WaterLevel - Depth, each bank a smoothstep from that floor back to the ground as built. Ground already lower stays.
+	 */
+	void ApplyWaterGaps(const FTerrainHeightParams& Params, const FTerrainGrid& Grid, const FTerrainCorridor& Corridor, TArray<float>& Heights)
+	{
+		for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
+		{
+			const float Floor = Params.WaterLevel - FMath::Max(Gap.Depth, 0.f);
+			const float Bank = FMath::Max(Gap.BankRun, 100.f);
+			const int32 X0 = FMath::FloorToInt(Grid.ColumnAt(Gap.MinX(), Params.SizeX));
+			const int32 X1 = FMath::CeilToInt(Grid.ColumnAt(Gap.MaxX(), Params.SizeX));
+			for (int32 X = X0; X <= X1; ++X)
+			{
+				const float PX = Grid.ColumnX(X, Params.SizeX);
+				const float Out = FMath::Max(Gap.StartX - PX, PX - Gap.EndX());
+				const float W = Out <= 0.f ? 0.f : FMath::SmoothStep(0.f, 1.f, Out / Bank);
+				if (W >= 1.f)
+				{
+					continue;
+				}
+				for (int32 Y = 0; Y < Grid.NumY; ++Y)
+				{
+					float& H = Heights[Y * Grid.NumX + X];
+					H = FMath::Min(H, FMath::Lerp(Floor, H, W));
+				}
+			}
+		}
+	}
+
 	void ApplyCorridor(const FTerrainHeightParams& Params, const FVector2D& NoiseOffset, const FTerrainGrid& Grid,
 		const FTerrainCorridor& Corridor, TArray<float>& Heights)
 	{
@@ -875,7 +975,9 @@ namespace
 			Shore.Init(Params, Corridor, Low);
 			if (Shore.IsValid())
 			{
-				Shore.RunIn.BuildLane(Grid, Params.SizeX, Profile);
+				// terrain-profile-features REQ-4 (T15b): the run-in comes from the profile without the feature steps, which go
+				// on after the SmoothMin, so a feature never moves the run-ins.
+				Shore.RunIn.BuildLane(Grid, Params.SizeX, Smooth);
 			}
 		}
 		const bool bShore = Shore.IsValid();
@@ -899,7 +1001,7 @@ namespace
 			// The shore at the lane centre: the lane takes its distance and widths, so it stays level across.
 			const FIslandShore::FCoastPoint ShoreCentre = bShore ? Shore.LaneCentre(PX, Corridor.CenterY) : FIslandShore::FCoastPoint();
 
-			// The profile per row: the lane's own, or on far rows the smooth part plus the widened steps.
+			// The profile per row: the smooth part through the run-in, then the lane's steps, or on far rows the widened steps.
 			const float RunInZ = bShore ? Shore.RunIn.Envelope(PX) : 0.f;
 			const float LaneRunInZ = bShore ? Shore.RunIn.Lane[X] : 0.f;
 			RowProfile.SetNumUninitialized(Grid.NumY);
@@ -907,7 +1009,7 @@ namespace
 			{
 				const float PY = Grid.RowY(Y, HalfY * 2.f);
 				const float W = bFarCliffMerge ? FarCliffBlendWeight(Corridor, PY) : 0.f;
-				RowProfile[Y] = W > 0.f ? Smooth[X] + FarCliffStepAt(Corridor, PX, PY, W) : Profile[X];
+				RowProfile[Y] = Smooth[X];
 				if (bShore)
 				{
 					// The run-in (REQ-5): lane and far rows alike start at beach height at both tips.
@@ -915,6 +1017,7 @@ namespace
 					const float RowRunInZ = W > 0.f ? FMath::Lerp(LaneRunInZ, RunInZ, W) : LaneRunInZ;
 					RowProfile[Y] = FIslandRunIn::SmoothMin(RowProfile[Y], RowRunInZ, FIslandRunIn::Blend);
 				}
+				RowProfile[Y] += W > 0.f ? FarCliffStepAt(Corridor, PX, PY, W) : Profile[X] - Smooth[X];
 			}
 
 			if (bFollow)
@@ -1218,6 +1321,12 @@ void FTerrainHeightField::Build(const FTerrainHeightParams& Params, const FTerra
 	{
 		ApplyCliffRoughness(Params, Grid, Corridor, OutHeights);
 	}
+	// terrain-profile-features: spires on the final ground, then the water gaps cut through everything.
+	for (const FTerrainCorridor& Corridor : Params.Corridors)
+	{
+		ApplySpires(Params, Grid, Corridor, OutHeights);
+		ApplyWaterGaps(Params, Grid, Corridor, OutHeights);
+	}
 }
 
 void FTerrainHeightField::ComputeOcclusion(const TArray<float>& Heights, const FTerrainGrid& Grid, float SizeX, float SizeY, float Radius, float Depth,
@@ -1278,7 +1387,7 @@ TArray<float> FTerrainHeightField::CliffColumnXs(TConstArrayView<FTerrainCorrido
 	{
 		for (const FTerrainCliff& Cliff : Corridor.Cliffs)
 		{
-			if (Corridor.CliffRoughness <= 0.f)
+			if (CliffRoughnessOf(Corridor, Cliff) <= 0.f)
 			{
 				// Exactly the face edges, in the (start, end) pairs InsertColumns expects without spans.
 				Xs.Add(Cliff.StartX);
@@ -1310,7 +1419,7 @@ void FTerrainHeightField::CliffZoneRockRamp(const FTerrainCorridor& Corridor, co
 {
 	OutXs.Reset();
 	OutRamp.Reset();
-	if (Corridor.CliffRoughness <= 0.f)
+	if (CliffRoughnessOf(Corridor, Cliff) <= 0.f)
 	{
 		return;
 	}
@@ -1341,7 +1450,7 @@ TArray<FVector2D> FTerrainHeightField::CliffZoneSpans(TConstArrayView<FTerrainCo
 
 FVector2D FTerrainHeightField::CliffZone(const FTerrainCorridor& Corridor, const FTerrainCliff& Cliff)
 {
-	if (Corridor.CliffRoughness <= 0.f)
+	if (CliffRoughnessOf(Corridor, Cliff) <= 0.f)
 	{
 		return FVector2D(Cliff.StartX, Cliff.EndX());
 	}
@@ -1349,6 +1458,20 @@ FVector2D FTerrainHeightField::CliffZone(const FTerrainCorridor& Corridor, const
 	const float A = Layout.ToX(Layout.Us[0]);
 	const float B = Layout.ToX(Layout.Us.Last());
 	return FVector2D(FMath::Min(A, B), FMath::Max(A, B));
+}
+
+TArray<FVector2D> FTerrainHeightField::ExcursionZones(const FTerrainCorridor& Corridor)
+{
+	TArray<FVector2D> Zones;
+	for (const FTerrainSpire& Spire : Corridor.Spires)
+	{
+		Zones.Emplace(Spire.MinX(), Spire.MaxX());
+	}
+	for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
+	{
+		Zones.Emplace(Gap.MinX(), Gap.MaxX());
+	}
+	return Zones;
 }
 
 FIslandCoastInfo FTerrainHeightField::IslandCoastInfo(const FTerrainHeightParams& Params, const FTerrainCorridor& Corridor,
@@ -1366,15 +1489,19 @@ FIslandCoastInfo FTerrainHeightField::IslandCoastInfo(const FTerrainHeightParams
 	}
 	FIslandRunIn RunIn;
 	RunIn.Init(Params, Corridor, Coast);
+	// As ApplyCorridor: the run-in sees the profile without the feature steps (terrain-profile-features T15b).
 	TArray<float> Profile;
-	BuildCorridorProfile(Params, MakeNoiseOffset(Params.Seed), Grid, Corridor, Profile);
-	RunIn.BuildLane(Grid, Params.SizeX, Profile);
-	const FVector2D Ends = RunIn.Ends(Grid, Params.SizeX, Profile);
+	TArray<float> Smooth;
+	BuildCorridorProfile(Params, MakeNoiseOffset(Params.Seed), Grid, Corridor, Profile, &Smooth);
+	RunIn.BuildLane(Grid, Params.SizeX, Smooth);
+	const FVector2D Ends = RunIn.Ends(Grid, Params.SizeX, Smooth);
 	Info.bValid = true;
 	Info.BackTipX = RunIn.BackTipX;
 	Info.FrontTipX = RunIn.FrontTipX;
 	Info.RunInEndX = Ends.X;
 	Info.RunInStartX = Ends.Y;
+	Info.ClearEndX = RunIn.BackTipX + FIslandRunIn::ClearLength;
+	Info.ClearStartX = RunIn.FrontTipX - FIslandRunIn::ClearLength;
 	return Info;
 }
 

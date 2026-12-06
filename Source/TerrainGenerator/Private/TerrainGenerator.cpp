@@ -1,5 +1,6 @@
 #include "TerrainGenerator.h"
 
+#include "Algo/AnyOf.h"
 #include "AI/NavigationSystemBase.h"
 #include "Components/BoxComponent.h"
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
@@ -117,6 +118,120 @@ namespace
 
 namespace
 {
+	// terrain-profile-features: spires and water-gap banks get their own grid lines (so the shapes aren't 10 m cells) and
+	// rock vertex colour. Spire: columns and rows every FeatureSpireLineStep over its footprint; full rock out to
+	// FeatureSpireRockShare of the base radius, fading to none at FeatureSpireRockFadeShare. Gap banks: columns every
+	// FeatureBankColumnStep, full rock over the bank, fading out over CliffRockFadeLow on the land side.
+	constexpr float FeatureSpireLineStep = 100.f;
+	constexpr float FeatureBankColumnStep = 200.f;
+	constexpr float FeatureSpireRockShare = 0.8f;
+	constexpr float FeatureSpireRockFadeShare = 1.25f;
+
+	void AddFeatureColumns(TConstArrayView<FTerrainCorridor> Corridors, TArray<float>& OutXs, TArray<FVector2D>& OutSpans)
+	{
+		auto AddEvery = [&OutXs](float From, float To, float Step)
+		{
+			const int32 Count = FMath::Max(1, FMath::CeilToInt((To - From) / Step));
+			for (int32 K = 0; K <= Count; ++K)
+			{
+				OutXs.Add(FMath::Lerp(From, To, float(K) / Count));
+			}
+		};
+		for (const FTerrainCorridor& Corridor : Corridors)
+		{
+			for (const FTerrainSpire& Spire : Corridor.Spires)
+			{
+				AddEvery(Spire.MinX(), Spire.MaxX(), FeatureSpireLineStep);
+				OutSpans.Emplace(Spire.MinX(), Spire.MaxX());
+			}
+			for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
+			{
+				AddEvery(Gap.MinX(), Gap.StartX, FeatureBankColumnStep);
+				AddEvery(Gap.EndX(), Gap.MaxX(), FeatureBankColumnStep);
+				OutSpans.Emplace(Gap.MinX(), Gap.StartX);
+				OutSpans.Emplace(Gap.EndX(), Gap.MaxX());
+			}
+		}
+	}
+
+	/** Rows every FeatureSpireLineStep across each spire's footprint, added to the grid's explicit rows. */
+	void AddSpireRows(TConstArrayView<FTerrainCorridor> Corridors, float SizeY, FTerrainGrid& Grid)
+	{
+		const float HalfY = SizeY * 0.5f;
+		TArray<float> Added;
+		for (const FTerrainCorridor& Corridor : Corridors)
+		{
+			for (const FTerrainSpire& Spire : Corridor.Spires)
+			{
+				const float Reach = FMath::Max(Spire.BaseRadius, 100.f) * FMath::Max(Spire.YSquash, 0.25f);
+				const int32 Count = FMath::Max(1, FMath::CeilToInt(2.f * Reach / FeatureSpireLineStep));
+				for (int32 K = 0; K <= Count; ++K)
+				{
+					const float FromStart = Corridor.CenterY - Reach + 2.f * Reach * K / Count + HalfY;
+					if (FromStart > 0.f && FromStart < SizeY)
+					{
+						Added.Add(FromStart);
+					}
+				}
+			}
+		}
+		if (Added.IsEmpty() || Grid.NumY < 2)
+		{
+			return;
+		}
+		TArray<float> All = Grid.Rows;
+		if (All.IsEmpty())
+		{
+			for (int32 Y = 0; Y < Grid.NumY; ++Y)
+			{
+				All.Add(Y * Grid.StepY);
+			}
+		}
+		// Existing rows closer than 40% of a line step to an added one go, so no sliver cells.
+		All.RemoveAll([&Added](float Row)
+		{
+			return Algo::AnyOf(Added, [Row](float A) { return FMath::Abs(Row - A) < FeatureSpireLineStep * 0.4f; });
+		});
+		All.Append(Added);
+		All.Sort();
+		Grid.Rows.Reset(All.Num());
+		for (const float Row : All)
+		{
+			if (Grid.Rows.IsEmpty() || Row - Grid.Rows.Last() > 0.01f)
+			{
+				Grid.Rows.Add(Row);
+			}
+		}
+		// The mesh edges always stay.
+		Grid.Rows[0] = 0.f;
+		if (Grid.Rows.Last() < SizeY - 0.01f)
+		{
+			Grid.Rows.Add(SizeY);
+		}
+		Grid.NumY = Grid.Rows.Num();
+	}
+
+	/** Steepness (vertex colour G) the spires and water-gap banks ask for at (PX, PY); never lower than OwnG. */
+	float FeatureRockG(TConstArrayView<FTerrainCorridor> Corridors, float PX, float PY, float OwnG)
+	{
+		float E = 0.f;
+		for (const FTerrainCorridor& Corridor : Corridors)
+		{
+			for (const FTerrainSpire& Spire : Corridor.Spires)
+			{
+				const float Base = FMath::Max(Spire.BaseRadius, 100.f);
+				const float D = FMath::Sqrt(FMath::Square(PX - Spire.X) + FMath::Square((PY - Corridor.CenterY) / FMath::Max(Spire.YSquash, 0.25f)));
+				E = FMath::Max(E, 1.f - FMath::SmoothStep(Base * FeatureSpireRockShare, Base * FeatureSpireRockFadeShare, D));
+			}
+			for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
+			{
+				const float Past = FMath::Max(Gap.MinX() - PX, PX - Gap.MaxX());
+				E = FMath::Max(E, 1.f - FMath::SmoothStep(0.f, CliffRockFadeLow, Past));
+			}
+		}
+		return E <= 0.f ? OwnG : FMath::Max(OwnG, FMath::Lerp(FMath::Max(OwnG, CliffRockNoneG), CliffRockFullG, E));
+	}
+
 	// WaterFloor box thickness, cm. Its top face sits at WaterLevel.
 	constexpr float WaterFloorThickness = 100.f;
 
@@ -339,6 +454,16 @@ FTerrainGrid ATerrainGenerator::MakeGrid() const
 	TArray<float> ColumnXs = FTerrainHeightField::CliffColumnXs(Corridors);
 	AddCliffRockFadeColumns(CliffRockFades(Corridors), ColumnXs);
 	Grid.InsertColumns(ColumnXs, SizeX, 100.f, FTerrainHeightField::CliffZoneSpans(Corridors));
+	// terrain-profile-features: spires and water-gap banks, each span's own columns only.
+	{
+		TArray<float> FeatureXs;
+		TArray<FVector2D> FeatureSpans;
+		AddFeatureColumns(Corridors, FeatureXs, FeatureSpans);
+		if (!FeatureXs.IsEmpty())
+		{
+			Grid.InsertColumns(FeatureXs, SizeX, FMath::Min(FeatureSpireLineStep, FeatureBankColumnStep) * 0.4f, FeatureSpans);
+		}
+	}
 	// The island's rounded start gets fine columns too, so its coast is smooth (HeliAce island-back-coast REQ-2).
 	if (TerrainType == ETerrainType::Island)
 	{
@@ -389,6 +514,7 @@ FTerrainGrid ATerrainGenerator::MakeGrid() const
 		Grid.ThinRows(Lane.CenterY - FineRowsMinusY, Lane.CenterY + FineRowsPlusY, FMath::RoundToInt(CoarseCellSizeY / Grid.StepY), SizeY,
 			KeepYs);
 	}
+	AddSpireRows(Corridors, SizeY, Grid);
 	return Grid;
 }
 
@@ -411,6 +537,15 @@ uint32 ATerrainGenerator::MakeGridKey() const
 		for (const FTerrainCliff& Cliff : Corridor.Cliffs)
 		{
 			Key = HashCombine(Key, HashCombine(GetTypeHash(Cliff.StartX), HashCombine(GetTypeHash(Cliff.Run), GetTypeHash(Cliff.Rise))));
+			Key = HashCombine(Key, GetTypeHash(Cliff.RoughnessScale));
+		}
+		for (const FTerrainSpire& Spire : Corridor.Spires)
+		{
+			Key = HashCombine(Key, HashCombine(GetTypeHash(Spire.X), HashCombine(GetTypeHash(Spire.BaseRadius), GetTypeHash(Spire.YSquash))));
+		}
+		for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
+		{
+			Key = HashCombine(Key, HashCombine(GetTypeHash(Gap.StartX), HashCombine(GetTypeHash(Gap.Width), GetTypeHash(Gap.BankRun))));
 		}
 	}
 	return Key;
@@ -563,6 +698,10 @@ void ATerrainGenerator::BuildGroundMesh(bool bUpdateDarkness, TArray<float>* Pre
 	}
 
 	const TArray<FCliffRockFade> RockFades = CliffRockFades(Corridors);
+	const bool bHasFeatureRock = Algo::AnyOf(Corridors, [](const FTerrainCorridor& Corridor)
+	{
+		return !Corridor.Spires.IsEmpty() || !Corridor.WaterGaps.IsEmpty();
+	});
 	for (int32 Y = 0; Y < NumY; ++Y)
 	{
 		// Far rows where the cliffs widened into hills: their forced rock and flat-side steepness fade out with them.
@@ -612,6 +751,10 @@ void ATerrainGenerator::BuildGroundMesh(bool bUpdateDarkness, TArray<float>* Pre
 			if (!RockFades.IsEmpty() && FarBlend < 1.f)
 			{
 				Steepness = FMath::Lerp(Steepness, CliffRockFadeG(RockFades, PX, PY, Steepness), 1.f - FarBlend);
+			}
+			if (bHasFeatureRock)
+			{
+				Steepness = FeatureRockG(Corridors, PX, PY, Steepness);
 			}
 			Colors.Add(FLinearColor(HeightAlpha, Steepness, 0.f, 1.f - Path));
 			Tangents.Add(FProcMeshTangent(FVector(1.f, 0.f, DHdX).GetSafeNormal(), false));

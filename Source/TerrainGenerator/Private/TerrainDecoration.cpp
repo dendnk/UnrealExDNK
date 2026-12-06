@@ -126,6 +126,7 @@ void FTerrainDecorationScatter::Scatter(const UTerrainDecorationSet& Set, TConst
 
 	const float StartX = FMath::Min(Lane.StartX, Lane.EndX);
 	const float EndX = FMath::Max(Lane.StartX, Lane.EndX);
+	const TArray<FVector2D> Excursions = FTerrainHeightField::ExcursionZones(Lane);
 
 	FSpacingGrid Spacing;
 	for (const FTerrainDecorationEntry& Entry : Set.Entries)
@@ -245,6 +246,15 @@ void FTerrainDecorationScatter::Scatter(const UTerrainDecorationSet& Set, TConst
 				{
 					continue;
 				}
+				// terrain-profile-features: nor on a spire or in a water gap (its banks included).
+				if (Excursions.ContainsByPredicate([X, Radius](const FVector2D& Zone)
+					{
+						constexpr float FeatureClearance = 50.f;
+						return X - Radius - FeatureClearance < Zone.Y && X + Radius + FeatureClearance > Zone.X;
+					}))
+				{
+					continue;
+				}
 
 				const FVector2D P(X, Lane.CenterY + Side * CentreDistance);
 				// Grounded footprints are checked by their highest ground (some of it on land) and stand on their lowest.
@@ -268,13 +278,21 @@ void FTerrainDecorationScatter::Scatter(const UTerrainDecorationSet& Set, TConst
 					continue;
 				}
 
+				// A mesh tilted to the ground leans its top sideways by up to its height times sin(tilt): the lean stays out of the
+				// lane too (terrain-profile-features T15d: a tilted rock reached 21 cm into the flight path).
+				const FQuat Tilt = FQuat::Slerp(FQuat::Identity, FQuat::FindBetweenNormals(Up, Normal), Entry.AlignToNormal);
+				const float Lean = FMath::Max(Info.Height, 0.f) * Scale * FMath::Sqrt(FMath::Max(0.f, 1.f - FMath::Square(Tilt.RotateVector(Up).Z)));
+				if (CentreDistance - Radius - Lean < Set.MinLaneDistance)
+				{
+					continue;
+				}
+
 				if (!Spacing.IsFree(P, Entry.MinSpacing, EntryIndex))
 				{
 					continue;
 				}
 				Spacing.Add(P, Entry.MinSpacing, EntryIndex);
 
-				const FQuat Tilt = FQuat::Slerp(FQuat::Identity, FQuat::FindBetweenNormals(Up, Normal), Entry.AlignToNormal);
 				// Stand on the contact disc, not just its centre: the downhill side of a wide rock or a trunk never floats.
 				if (!Entry.bGroundFootprint && Entry.ContactRadiusFraction > 0.f)
 				{

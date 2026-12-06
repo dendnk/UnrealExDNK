@@ -50,7 +50,80 @@ struct TERRAINGENERATOR_API FTerrainCliff
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Cliff")
 	float Rise = -500.f;
 
+	/**
+	 * Scales the corridor's CliffRoughness, CliffLipDepth and CliffToeDepth for this cliff (terrain-profile-features):
+	 * 1 = as the corridor says, 0 = a clean face with no rough zone (terraces, pits: steps too close for a lip and toe).
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Cliff", meta = (ClampMin = "0", ClampMax = "1"))
+	float RoughnessScale = 1.f;
+
 	float EndX() const { return StartX + FMath::Max(Run, 1.f); }
+};
+
+/**
+ * A rock column on the corridor's centre line (terrain-profile-features): a 2-D bump added on top of the ground, not a
+ * step across the whole width. Radial falloff from TopRadius (flat-ish top) to BaseRadius (where it meets the ground),
+ * along Y scaled by YSquash (1 = round). Leaves the lane band on purpose (FTerrainHeightField::ExcursionZones). Actor-local cm.
+ */
+USTRUCT(BlueprintType)
+struct TERRAINGENERATOR_API FTerrainSpire
+{
+	GENERATED_BODY()
+
+	/** X of the column's centre. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spire")
+	float X = 0.f;
+
+	/** Radius where the column meets the ground, cm. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spire", meta = (ClampMin = "100", Units = "cm"))
+	float BaseRadius = 500.f;
+
+	/** Radius of the top, cm. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spire", meta = (ClampMin = "50", Units = "cm"))
+	float TopRadius = 200.f;
+
+	/** Height of the top above the ground under the centre, cm. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spire", meta = (ClampMin = "0", Units = "cm"))
+	float Height = 3000.f;
+
+	/** Footprint along Y relative to X: 1 = round, 2 = twice as long across the lane. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spire", meta = (ClampMin = "0.25"))
+	float YSquash = 1.f;
+
+	float MinX() const { return X - BaseRadius; }
+	float MaxX() const { return X + BaseRadius; }
+};
+
+/**
+ * A sea channel across the whole island (terrain-profile-features): over [StartX, StartX + Width] the ground is
+ * Depth below the water level, with banks BankRun wide on both sides easing it back to the ground. Carved after the
+ * coastline falloff; the coastline and run-ins don't see it. Leaves the lane band on purpose. Actor-local cm.
+ */
+USTRUCT(BlueprintType)
+struct TERRAINGENERATOR_API FTerrainWaterGap
+{
+	GENERATED_BODY()
+
+	/** X where the open water starts (the bottom of the near bank). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap")
+	float StartX = 0.f;
+
+	/** Length of the open water along X, cm. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap", meta = (ClampMin = "100", Units = "cm"))
+	float Width = 4000.f;
+
+	/** Width of each bank along X, cm. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap", meta = (ClampMin = "100", Units = "cm"))
+	float BankRun = 1500.f;
+
+	/** Depth of the channel floor below the water level, cm. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap", meta = (ClampMin = "0", Units = "cm"))
+	float Depth = 500.f;
+
+	float EndX() const { return StartX + Width; }
+	/** The whole carve, banks included. */
+	float MinX() const { return StartX - BankRun; }
+	float MaxX() const { return EndX() + BankRun; }
 };
 
 /**
@@ -268,4 +341,12 @@ struct TERRAINGENERATOR_API FTerrainCorridor
 	/** The cliffs this corridor has now: set at run time per island, never saved. */
 	UPROPERTY(Transient, VisibleInstanceOnly, BlueprintReadOnly, Category = "Corridor|Cliffs")
 	TArray<FTerrainCliff> Cliffs;
+
+	/** The rock columns this corridor has now (terrain-profile-features): set at run time per island, never saved. */
+	UPROPERTY(Transient, VisibleInstanceOnly, BlueprintReadOnly, Category = "Corridor|Features")
+	TArray<FTerrainSpire> Spires;
+
+	/** The sea channels this corridor has now (terrain-profile-features): set at run time per island, never saved. */
+	UPROPERTY(Transient, VisibleInstanceOnly, BlueprintReadOnly, Category = "Corridor|Features")
+	TArray<FTerrainWaterGap> WaterGaps;
 };

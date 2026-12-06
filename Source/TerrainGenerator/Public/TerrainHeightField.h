@@ -126,6 +126,12 @@ struct FIslandCoastInfo
 	/** Where the back run-in ends and the front one starts: the lane follows its own profile in between. */
 	float RunInEndX = 0.f;
 	float RunInStartX = 0.f;
+	/**
+	 * The clear start's reach (island-coastline-rebuild REQ-6): within it the lane rises at most 8 deg, so a feature there
+	 * would pull the run-in along (terrain-profile-features T15b). BackTipX + ClearLength and FrontTipX - ClearLength.
+	 */
+	float ClearEndX = 0.f;
+	float ClearStartX = 0.f;
 };
 
 /** Pure height maths: no world, no components, so it can be tested headless. */
@@ -209,6 +215,12 @@ struct TERRAINGENERATOR_API FTerrainHeightField
 	 * high side and the toe on the low side (REQ-10 of HeliAce's terrain-cliff-drops). Nothing but the cliff goes in here.
 	 */
 	static FVector2D CliffZone(const FTerrainCorridor& Corridor, const FTerrainCliff& Cliff);
+
+	/**
+	 * terrain-profile-features: the X ranges (min, max) where the corridor's ground leaves its band on purpose: every spire's
+	 * base and every water gap with its banks. Lane-band and hill checks skip them.
+	 */
+	static TArray<FVector2D> ExcursionZones(const FTerrainCorridor& Corridor);
 
 	/**
 	 * Local X where an island land-width corridor's rounded start ends and its straight, full-width sides begin (HeliAce
