@@ -105,11 +105,12 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Suppression", meta = (ClampMin = "0.0", Units = "s"))
 	float ShieldSuppressionTime = 0.0f;
 
-	// Enemy weapons only: this weapon's damage per shot = the enemy's registry Damage x this share, so an enemy with
-	// several weapons gives each its own damage. 1 = the row's Damage unchanged. Read by HeliAce
-	// AEnemyBase::SetWeaponDamage; player weapons ignore it. Synced with economy.js (tank-agl-and-mg-variants REQ-11).
+	// Enemy weapons only: 0 = this weapon deals the enemy's registry Damage. Above 0 = damage per shot = the level's
+	// enemy damage x challenge x this value, independent of the enemy's row DamageMultiplier (a tank's secondary gun
+	// hits like the enemy it was copied from). Read by HeliAce AEnemyBase::SetWeaponDamage; player weapons ignore it.
+	// Synced with economy.js (tank-agl-and-mg-variants-findings REQ-1).
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Weapon|Enemy", meta = (ClampMin = "0.0"))
-	float EnemyDamageShare = 1.0f;
+	float EnemyDamageMultiplier = 0.0f;
 
 	UPROPERTY(BlueprintAssignable, BlueprintCallable)
 	FOnWeaponDataPropertyChangedEvent OnWeaponDataPropertyChanged;
