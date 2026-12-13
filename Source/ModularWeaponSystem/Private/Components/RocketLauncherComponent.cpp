@@ -4,6 +4,52 @@
 #include "GameFramework/ProjectileMovementComponent.h"
 #include "Projectiles/ProjectileBase.h"
 #include "UnrealExDNKUtils.h"
+#include "Components/SkinnedMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
+
+namespace
+{
+	// Launch FX sits at the back of the rocket pod, where the motor fires, not at the muzzle (the pod's front end).
+	// A mesh marks each pod's back with a "LaunchFX*" socket (e.g. LaunchFX_Rocket_L/_R); the one nearest the
+	// muzzle wins, so it follows the side the owner picked. Without such a socket the FX stays at the muzzle.
+	FTransform FindLaunchFXTransform(const AActor* Owner, const FTransform& MuzzleTransform)
+	{
+		static const FString Prefix = TEXT("LaunchFX");
+		FTransform Best = MuzzleTransform;
+		float BestDistSq = TNumericLimits<float>::Max();
+		if (!IsValid(Owner))
+		{
+			return Best;
+		}
+		TInlineComponentArray<UMeshComponent*> Meshes(Owner);
+		for (const UMeshComponent* Mesh : Meshes)
+		{
+			if (!IsValid(Mesh) || !Mesh->IsVisible())
+			{
+				continue;
+			}
+			for (const FName& Socket : Mesh->GetAllSocketNames())
+			{
+				if (!Socket.ToString().StartsWith(Prefix))
+				{
+					continue;
+				}
+				const FTransform SocketTransform = Mesh->GetSocketTransform(Socket);
+				const float DistSq = FVector::DistSquared(SocketTransform.GetLocation(), MuzzleTransform.GetLocation());
+				if (DistSq < BestDistSq)
+				{
+					BestDistSq = DistSq;
+					// Turned 180 degrees about the muzzle's up axis: the motor's blast goes out the back of the pod.
+					// Facing forward it only looked right in flight (the helicopter outran it) and shot forward at a hover.
+					const FQuat BackBlast = MuzzleTransform.GetRotation() * FQuat(FVector::UpVector, PI);
+					Best = FTransform(BackBlast, SocketTransform.GetLocation(), MuzzleTransform.GetScale3D());
+				}
+			}
+		}
+		return Best;
+	}
+}
+
 
 URocketLauncherComponent::URocketLauncherComponent()
 {
@@ -107,7 +153,7 @@ void URocketLauncherComponent::FireProjectile()
 
 	ConsumeAmmo(WeaponDataRuntime->AmmoPerShot);
 
-	SpawnShotFX(MuzzleTransform);
+	SpawnShotFX(FindLaunchFXTransform(Owner, MuzzleTransform));
 	PlaySoundAtLocation(WeaponDataRuntime->FXData.FireSound, MuzzleTransform.GetLocation());
 }
 
