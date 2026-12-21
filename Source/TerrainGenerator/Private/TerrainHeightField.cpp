@@ -25,6 +25,48 @@ namespace
 		return 1.f - FMath::SmoothStep(0.f, 1.f, (Dist - Inner) / Falloff);
 	}
 
+	/**
+	 * Grid without its inserted columns (FTerrainGrid::InsertColumns): the regular layout, fine end included. The lane
+	 * profile's shaping and the island run-in are built on it (HeliAce lane-water-features REQ-8): both depend on the column
+	 * spacing (the range and slope fit count columns, the run-in's smooth-min feedback never lets go on 2.5 m columns), so
+	 * on the regular layout a feature's columns can't move the run-ins or the lane away from the feature.
+	 */
+	FTerrainGrid RegularColumns(const FTerrainGrid& Grid, float SizeX)
+	{
+		FTerrainGrid Regular = Grid;
+		if (Grid.Columns.IsEmpty() || Grid.StepX <= 0.f)
+		{
+			return Regular;
+		}
+		Regular.Columns.Reset();
+		if (Grid.FineFrom != INDEX_NONE && Grid.FineStepX > 0.f)
+		{
+			// The fine end starts on a regular column; an inserted column may have replaced it, so take the one at or before.
+			const int32 FineFrom = FMath::FloorToInt((Grid.Columns[FMath::Clamp(Grid.FineFrom, 0, Grid.NumX - 1)] + 0.01f) / Grid.StepX);
+			const float FineStart = FineFrom * Grid.StepX;
+			Regular.FineFrom = FineFrom;
+			Regular.NumX = FineFrom + FMath::Max(1, FMath::RoundToInt((SizeX - FineStart) / Grid.FineStepX)) + 1;
+		}
+		else
+		{
+			Regular.FineFrom = INDEX_NONE;
+			Regular.NumX = FMath::RoundToInt(SizeX / Grid.StepX) + 1;
+		}
+		return Regular;
+	}
+
+	/** Values per column of From, linearly interpolated at To's columns (same SizeX). */
+	void ResampleColumns(const FTerrainGrid& From, TConstArrayView<float> Values, const FTerrainGrid& To, float SizeX, TArray<float>& Out)
+	{
+		Out.SetNumUninitialized(To.NumX);
+		for (int32 X = 0; X < To.NumX; ++X)
+		{
+			const float FX = From.ColumnAt(To.ColumnX(X, SizeX), SizeX);
+			const int32 X0 = FMath::Min(FMath::FloorToInt(FX), From.NumX - 2);
+			Out[X] = FMath::Lerp(Values[X0], Values[X0 + 1], FMath::Clamp(FX - X0, 0.f, 1.f));
+		}
+	}
+
 	/** Rescales Profile so its min..max over the corridor's X range spans [Low, High]. */
 	void RemapProfile(const FTerrainGrid& Grid, float HalfX, float StartX, float EndX, float Low, float High, TArray<float>& Profile)
 	{
@@ -132,10 +174,46 @@ namespace
 			ProfileParams.Octaves = Corridor.ProfileOctaves;
 		}
 
-		OutProfile.SetNumUninitialized(Grid.NumX);
-		for (int32 X = 0; X < Grid.NumX; ++X)
+		// The smooth profile is shaped on the regular columns and interpolated onto the inserted ones (RegularColumns).
+		const float MaxSlope = FMath::Tan(FMath::DegreesToRadians(FMath::Clamp(Corridor.MaxSlopeDeg, 0.f, 89.f)));
+		auto ShapeSmooth = [&](const FTerrainGrid& G, TArray<float>& Out)
 		{
-			OutProfile[X] = FTerrainHeightField::SampleBase(ProfileParams, NoiseOffset, Grid.ColumnX(X, Params.SizeX), Corridor.CenterY, bApplyMask);
+			Out.SetNumUninitialized(G.NumX);
+			for (int32 X = 0; X < G.NumX; ++X)
+			{
+				Out[X] = FTerrainHeightField::SampleBase(ProfileParams, NoiseOffset, G.ColumnX(X, Params.SizeX), Corridor.CenterY, bApplyMask);
+			}
+			const TBitArray<> NoFaces(false, G.NumX);
+			// The fine end starts past the lane, so every step over StartX..EndX is StepX long.
+			const float MaxStep = MaxSlope * G.StepX;
+			const int32 Passes = Corridor.bRemapToRange ? FMath::Clamp(Corridor.RemapPasses, 1, 8) : 1;
+			for (int32 Pass = 0; Pass < Passes; ++Pass)
+			{
+				if (Corridor.bRemapToRange)
+				{
+					RemapProfile(G, HalfX, StartX, EndX, Low, High, Out);
+					if (Corridor.SlopeFitShare > 0.f)
+					{
+						FitProfileSlope(G, HalfX, StartX, EndX, Low, MaxStep, Corridor.SlopeFitShare, NoFaces, Out);
+					}
+				}
+				for (float& H : Out)
+				{
+					H = FMath::Clamp(H, Low, High);
+				}
+				LimitProfileSlope(G, MaxSlope, NoFaces, Out);
+			}
+		};
+		if (Grid.Columns.IsEmpty())
+		{
+			ShapeSmooth(Grid, OutProfile);
+		}
+		else
+		{
+			const FTerrainGrid Regular = RegularColumns(Grid, Params.SizeX);
+			TArray<float> RegularProfile;
+			ShapeSmooth(Regular, RegularProfile);
+			ResampleColumns(Regular, RegularProfile, Grid, Params.SizeX, OutProfile);
 		}
 
 		// Step offset per column (sum of the rises behind it, linear across a face) and the face cells.
@@ -161,28 +239,6 @@ namespace
 					Faces[X] = true;
 				}
 			}
-		}
-		const TBitArray<> NoFaces(false, Grid.NumX);
-
-		const float MaxSlope = FMath::Tan(FMath::DegreesToRadians(FMath::Clamp(Corridor.MaxSlopeDeg, 0.f, 89.f)));
-		// The fine end starts past the lane, so every step over StartX..EndX is StepX long.
-		const float MaxStep = MaxSlope * Grid.StepX;
-		const int32 Passes = Corridor.bRemapToRange ? FMath::Clamp(Corridor.RemapPasses, 1, 8) : 1;
-		for (int32 Pass = 0; Pass < Passes; ++Pass)
-		{
-			if (Corridor.bRemapToRange)
-			{
-				RemapProfile(Grid, HalfX, StartX, EndX, Low, High, OutProfile);
-				if (Corridor.SlopeFitShare > 0.f)
-				{
-					FitProfileSlope(Grid, HalfX, StartX, EndX, Low, MaxStep, Corridor.SlopeFitShare, NoFaces, OutProfile);
-				}
-			}
-			for (float& H : OutProfile)
-			{
-				H = FMath::Clamp(H, Low, High);
-			}
-			LimitProfileSlope(Grid, MaxSlope, NoFaces, OutProfile);
 		}
 
 		if (!Corridor.Cliffs.IsEmpty())
@@ -237,10 +293,21 @@ namespace
 			return FMath::Tan(FMath::DegreesToRadians(FMath::Lerp(EdgeDeg, MaxDeg, T)));
 		};
 		auto PastAt = [&](int32 Y) { return FMath::Abs(Grid.RowY(Y, HalfY * 2.f) - Corridor.CenterY) - Corridor.HalfWidth; };
+		// The inner end of the regular row cell (StepY apart) the step lies in: rows inserted inside a cell (a pond's shore
+		// lines, lane-water-features) all take that cell's slope, so they never ramp the bank up faster than regular rows.
+		auto InnerPastAt = [&](int32 Prev, int32 Y)
+		{
+			const float FromStart = Grid.RowY(Prev, HalfY * 2.f) + HalfY;
+			const bool bPlus = Y > Prev;
+			const float Cell = Grid.StepY > 0.f
+				? (bPlus ? FMath::FloorToFloat(FromStart / Grid.StepY + 0.001f) : FMath::CeilToFloat(FromStart / Grid.StepY - 0.001f)) * Grid.StepY
+				: FromStart;
+			return FMath::Abs(Cell - HalfY - Corridor.CenterY) - Corridor.HalfWidth;
+		};
 		auto Limit = [&](int32 Y, int32 Prev)
 		{
 			// The step's inner end sets its slope, so the first row past the edge gets exactly BankEdgeSlopeDeg.
-			const float Step = MaxStepAt(PastAt(Prev)) * FMath::Abs(Grid.RowY(Y, HalfY * 2.f) - Grid.RowY(Prev, HalfY * 2.f));
+			const float Step = MaxStepAt(Grid.Rows.IsEmpty() ? PastAt(Prev) : InnerPastAt(Prev, Y)) * FMath::Abs(Grid.RowY(Y, HalfY * 2.f) - Grid.RowY(Prev, HalfY * 2.f));
 			Column[Y] = FMath::Clamp(Column[Y], Column[Prev] - Step, Column[Prev] + Step);
 		};
 		for (int32 Y = 1; Y < Grid.NumY; ++Y)
@@ -309,6 +376,18 @@ namespace
 		 */
 		void BuildLane(const FTerrainGrid& Grid, float SizeX, TConstArrayView<float> Profile)
 		{
+			// On the regular columns, interpolated onto the inserted ones: on 2.5 m columns the smooth-min feedback keeps
+			// the cap under Free for good, so a feature's columns ran the run-in on to the middle (lane-water-features REQ-8).
+			if (!Grid.Columns.IsEmpty())
+			{
+				const FTerrainGrid Regular = RegularColumns(Grid, SizeX);
+				TArray<float> RegularProfile;
+				ResampleColumns(Grid, Profile, Regular, SizeX, RegularProfile);
+				BuildLane(Regular, SizeX, RegularProfile);
+				const TArray<float> RegularLane = MoveTemp(Lane);
+				ResampleColumns(Regular, RegularLane, Grid, SizeX, Lane);
+				return;
+			}
 			Lane.Init(TNumericLimits<float>::Max(), Grid.NumX);
 			const float MidX = (BackTipX + FrontTipX) * 0.5f;
 			auto Pass = [&](int32 First, int32 Last, int32 Dir, float TipX)
@@ -366,6 +445,23 @@ namespace
 		 */
 		FVector2D Ends(const FTerrainGrid& Grid, float SizeX, TConstArrayView<float> Profile) const
 		{
+			// On the regular columns like BuildLane, so a feature's columns never move the ends.
+			if (!Grid.Columns.IsEmpty())
+			{
+				const FTerrainGrid Regular = RegularColumns(Grid, SizeX);
+				FIslandRunIn RegularRunIn = *this;
+				TArray<float> RegularProfile;
+				ResampleColumns(Grid, Profile, Regular, SizeX, RegularProfile);
+				if (Lane.Num() == Grid.NumX)
+				{
+					ResampleColumns(Grid, Lane, Regular, SizeX, RegularRunIn.Lane);
+				}
+				else
+				{
+					RegularRunIn.Lane.Reset();
+				}
+				return RegularRunIn.Ends(Regular, SizeX, RegularProfile);
+			}
 			const float MidX = (BackTipX + FrontTipX) * 0.5f;
 			FVector2D Out(BackTipX, FrontTipX);
 			for (int32 X = 0; X < Grid.NumX; ++X)
@@ -925,10 +1021,103 @@ namespace
 	 * terrain-profile-features: every water gap carved across the whole width, after the coast: open water at
 	 * WaterLevel - Depth, each bank a smoothstep from that floor back to the ground as built. Ground already lower stays.
 	 */
+	/** Signed distance from P to a rounded box (centre C, half extents H, corner radius R): negative inside. */
+	float RoundedBoxDistance(const FVector2D& P, const FVector2D& C, const FVector2D& H, float R)
+	{
+		R = FMath::Clamp(R, 0.f, FMath::Min(H.X, H.Y));
+		const FVector2D Q(FMath::Abs(P.X - C.X) - (H.X - R), FMath::Abs(P.Y - C.Y) - (H.Y - R));
+		const FVector2D Out(FMath::Max(Q.X, 0.f), FMath::Max(Q.Y, 0.f));
+		return Out.Size() + FMath::Min(FMath::Max(Q.X, Q.Y), 0.f) - R;
+	}
+
+	/** lane-water-features: corner radius share of a pond's / islet's smaller half extent, so it reads as an oval. */
+	constexpr float WaterShapeRoundness = 0.9f;
+	/** lane-water-features: depth at the outer edge of the shallow shelf, cm. */
+	constexpr float WaterShelfDepth = 100.f;
+
+	/**
+	 * lane-water-features: the shore profile of a pond or an islet at signed distance S from the waterline (+ toward land,
+	 * - into the water), never above the ground H: ground past BankRun, eased down to the beach top, a dry beach down to
+	 * the waterline, a shallow shelf, then a <= 45 deg drop to the floor.
+	 */
+	float WaterShoreZ(const FTerrainHeightParams& Params, const FTerrainCorridor& Corridor, const FTerrainWaterGap& Gap, float S, float H)
+	{
+		const float Water = Params.WaterLevel;
+		const float Bank = FMath::Max(Gap.BankRun, 100.f);
+		const float Beach = FMath::Clamp(Gap.BeachRun, 0.f, Bank - 50.f);
+		const float BeachTop = Water + FMath::Max(Corridor.BeachHeight, 0.f);
+		const float Floor = Water - FMath::Max(Gap.Depth, WaterShelfDepth);
+		float Z;
+		if (S >= Bank)
+		{
+			return H;
+		}
+		if (S >= Beach)
+		{
+			Z = FMath::Lerp(BeachTop, H, FMath::SmoothStep(0.f, 1.f, (S - Beach) / (Bank - Beach)));
+		}
+		else if (S >= 0.f)
+		{
+			Z = Beach > 0.f ? FMath::Lerp(Water, BeachTop, S / Beach) : BeachTop;
+		}
+		else
+		{
+			const float Shelf = FMath::Max(Gap.ShelfRun, 1.f);
+			const float Sea = -S;
+			if (Sea <= Shelf)
+			{
+				Z = FMath::Lerp(Water, Water - WaterShelfDepth, Sea / Shelf);
+			}
+			else
+			{
+				// Smoothstep's steepest slope is 1.5 x the mean, so a run of 1.5 x the drop keeps it <= 45 deg.
+				const float Drop = FMath::Max((Water - WaterShelfDepth) - Floor, 0.f);
+				const float Run = FMath::Max(Drop * 1.5f, 1.f);
+				Z = FMath::Lerp(Water - WaterShelfDepth, Floor, FMath::SmoothStep(0.f, 1.f, (Sea - Shelf) / Run));
+			}
+		}
+		return FMath::Min(H, Z);
+	}
+
+	/** lane-water-features: signed distance from the waterline at (PX, PY), + toward land, for a Pond or Islets gap. */
+	float WaterShoreDistance(const FTerrainCorridor& Corridor, const FTerrainWaterGap& Gap, float PX, float PY)
+	{
+		const FVector2D P(PX, PY - Corridor.CenterY);
+		if (Gap.Shape == ETerrainWaterShape::Pond)
+		{
+			const FVector2D Half(FMath::Max(Gap.Width, 100.f) * 0.5f, FMath::Max(Gap.HalfWidthY, 100.f));
+			return RoundedBoxDistance(P, FVector2D(Gap.StartX + Half.X, 0.f), Half, WaterShapeRoundness * FMath::Min(Half.X, Half.Y));
+		}
+		// Islets: land is the main island before StartX, the land after EndX and every islet.
+		float S = FMath::Max(Gap.StartX - PX, PX - Gap.EndX());
+		for (const FBox2D& Islet : Gap.Islets)
+		{
+			const FVector2D Half = Islet.GetExtent();
+			S = FMath::Max(S, -RoundedBoxDistance(P, Islet.GetCenter(), Half, WaterShapeRoundness * FMath::Min(Half.X, Half.Y)));
+		}
+		return S;
+	}
+
 	void ApplyWaterGaps(const FTerrainHeightParams& Params, const FTerrainGrid& Grid, const FTerrainCorridor& Corridor, TArray<float>& Heights)
 	{
+		const float HalfY = Params.SizeY * 0.5f;
 		for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
 		{
+			if (Gap.Shape != ETerrainWaterShape::Channel)
+			{
+				const int32 X0 = FMath::Max(FMath::FloorToInt(Grid.ColumnAt(Gap.MinX(), Params.SizeX)), 0);
+				const int32 X1 = FMath::Min(FMath::CeilToInt(Grid.ColumnAt(Gap.MaxX(), Params.SizeX)), Grid.NumX - 1);
+				for (int32 X = X0; X <= X1; ++X)
+				{
+					const float PX = Grid.ColumnX(X, Params.SizeX);
+					for (int32 Y = 0; Y < Grid.NumY; ++Y)
+					{
+						float& H = Heights[Y * Grid.NumX + X];
+						H = WaterShoreZ(Params, Corridor, Gap, WaterShoreDistance(Corridor, Gap, PX, Grid.RowY(Y, HalfY * 2.f)), H);
+					}
+				}
+				continue;
+			}
 			const float Floor = Params.WaterLevel - FMath::Max(Gap.Depth, 0.f);
 			const float Bank = FMath::Max(Gap.BankRun, 100.f);
 			const int32 X0 = FMath::FloorToInt(Grid.ColumnAt(Gap.MinX(), Params.SizeX));
@@ -1470,6 +1659,23 @@ TArray<FVector2D> FTerrainHeightField::ExcursionZones(const FTerrainCorridor& Co
 	for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
 	{
 		Zones.Emplace(Gap.MinX(), Gap.MaxX());
+	}
+	return Zones;
+}
+
+TArray<FVector2D> FTerrainHeightField::DecorationKeepOutZones(const FTerrainCorridor& Corridor)
+{
+	TArray<FVector2D> Zones;
+	for (const FTerrainSpire& Spire : Corridor.Spires)
+	{
+		Zones.Emplace(Spire.MinX(), Spire.MaxX());
+	}
+	for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
+	{
+		if (Gap.Shape == ETerrainWaterShape::Channel)
+		{
+			Zones.Emplace(Gap.MinX(), Gap.MaxX());
+		}
 	}
 	return Zones;
 }

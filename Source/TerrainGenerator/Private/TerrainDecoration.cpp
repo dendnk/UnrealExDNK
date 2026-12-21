@@ -126,7 +126,8 @@ void FTerrainDecorationScatter::Scatter(const UTerrainDecorationSet& Set, TConst
 
 	const float StartX = FMath::Min(Lane.StartX, Lane.EndX);
 	const float EndX = FMath::Max(Lane.StartX, Lane.EndX);
-	const TArray<FVector2D> Excursions = FTerrainHeightField::ExcursionZones(Lane);
+	// lane-water-features: ponds and islets aren't listed; the height-above-water test keeps decorations off their water.
+	const TArray<FVector2D> Excursions = FTerrainHeightField::DecorationKeepOutZones(Lane);
 
 	FSpacingGrid Spacing;
 	for (const FTerrainDecorationEntry& Entry : Set.Entries)

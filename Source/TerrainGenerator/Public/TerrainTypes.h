@@ -28,6 +28,18 @@ enum class ETerrainCorridorBankMode : uint8
 	FollowProfile,
 };
 
+/** What a FTerrainWaterGap carves (HeliAce lane-water-features). */
+UENUM(BlueprintType)
+enum class ETerrainWaterShape : uint8
+{
+	/** A sea channel across the whole width with rock banks (terrain-profile-features). */
+	Channel,
+	/** A closed lake on the corridor: a rounded box of water around CenterY, with a beach ring all around. */
+	Pond,
+	/** Sea over [StartX, EndX] except the Islets, each with its own beach ring; land comes back past EndX. */
+	Islets,
+};
+
 /**
  * An abrupt step in a corridor's profile: over [StartX, StartX + Run] the ground changes by Rise (negative = drops going
  * +X). It runs across the whole terrain width; the face is one grid cell (ATerrainGenerator::MakeGrid puts columns at both
@@ -120,7 +132,41 @@ struct TERRAINGENERATOR_API FTerrainWaterGap
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap", meta = (ClampMin = "0", Units = "cm"))
 	float Depth = 500.f;
 
+	/**
+	 * HeliAce lane-water-features: Channel = the fields above only. Pond: StartX/Width are the water's extent along X and
+	 * HalfWidthY its half width across Y. Islets: StartX/Width are the sea's extent (from the main island's waterline to
+	 * where land comes back) and Islets the land inside it. For both, BankRun is the shore ring on the land side and Depth
+	 * the floor below the water level.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap")
+	ETerrainWaterShape Shape = ETerrainWaterShape::Channel;
+
+	/** Pond: half the water's width across Y, around the corridor's CenterY, cm. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap", meta = (ClampMin = "100", Units = "cm"))
+	float HalfWidthY = 1500.f;
+
+	/** Islets: each islet's waterline box; X actor-local, Y relative to the corridor's CenterY, cm. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap")
+	TArray<FBox2D> Islets;
+
+	/** Pond/Islets: dry beach from the waterline up to the corridor's BeachHeight, cm (inside BankRun). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap", meta = (ClampMin = "0", Units = "cm"))
+	float BeachRun = 600.f;
+
+	/** Pond/Islets: shallow shelf from the waterline out into the water before the drop to Depth, cm. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap", meta = (ClampMin = "0", Units = "cm"))
+	float ShelfRun = 400.f;
+
 	float EndX() const { return StartX + Width; }
+	/** Moves the gap (and its islets) along X. */
+	void ShiftX(float Delta)
+	{
+		StartX += Delta;
+		for (FBox2D& Islet : Islets)
+		{
+			Islet = Islet.ShiftBy(FVector2D(Delta, 0.f));
+		}
+	}
 	/** The whole carve, banks included. */
 	float MinX() const { return StartX - BankRun; }
 	float MaxX() const { return EndX() + BankRun; }

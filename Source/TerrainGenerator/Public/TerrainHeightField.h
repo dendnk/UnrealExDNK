@@ -223,6 +223,13 @@ struct TERRAINGENERATOR_API FTerrainHeightField
 	static TArray<FVector2D> ExcursionZones(const FTerrainCorridor& Corridor);
 
 	/**
+	 * HeliAce lane-water-features: the X ranges where no decoration may stand at all: every spire's base and every Channel
+	 * water gap with its banks. Ponds and islet chains aren't listed: their water is kept clear by the decorations'
+	 * height-above-water test, so their banks and islet tops can still hold trees.
+	 */
+	static TArray<FVector2D> DecorationKeepOutZones(const FTerrainCorridor& Corridor);
+
+	/**
 	 * Local X where an island land-width corridor's rounded start ends and its straight, full-width sides begin (HeliAce
 	 * island-back-coast REQ-2). Before it the land narrows to the shore, which meets the centre line at StartX.
 	 */

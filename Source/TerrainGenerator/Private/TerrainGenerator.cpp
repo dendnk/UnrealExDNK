@@ -126,9 +126,22 @@ namespace
 	constexpr float FeatureBankColumnStep = 200.f;
 	constexpr float FeatureSpireRockShare = 0.8f;
 	constexpr float FeatureSpireRockFadeShare = 1.25f;
+	// lane-water-features: columns and rows this far apart over a pond or an islet chain with its shore rings, cm.
+	constexpr float FeatureShoreLineStep = 250.f;
 
-	void AddFeatureColumns(TConstArrayView<FTerrainCorridor> Corridors, TArray<float>& OutXs, TArray<FVector2D>& OutSpans)
+	void AddFeatureColumns(TConstArrayView<FTerrainCorridor> Corridors, float LatticeStepX, float HalfX, TArray<float>& OutXs,
+		TArray<FVector2D>& OutSpans)
 	{
+		// Pond / islet columns sit on a sub-lattice of the regular columns (every regular column among them), so the lane
+		// profile and run-in, shaped on the regular columns, carry over exactly (lane-water-features REQ-8).
+		auto AddOnLattice = [&OutXs, LatticeStepX, HalfX](float From, float To, float Step)
+		{
+			const float Sub = LatticeStepX / FMath::Max(1, FMath::CeilToInt(LatticeStepX / Step));
+			for (int32 J = FMath::FloorToInt((From + HalfX) / Sub); J <= FMath::CeilToInt((To + HalfX) / Sub); ++J)
+			{
+				OutXs.Add(J * Sub - HalfX);
+			}
+		};
 		auto AddEvery = [&OutXs](float From, float To, float Step)
 		{
 			const int32 Count = FMath::Max(1, FMath::CeilToInt((To - From) / Step));
@@ -146,6 +159,19 @@ namespace
 			}
 			for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
 			{
+				if (Gap.Shape != ETerrainWaterShape::Channel)
+				{
+					if (LatticeStepX > 0.f)
+					{
+						AddOnLattice(Gap.MinX(), Gap.MaxX(), FeatureShoreLineStep);
+					}
+					else
+					{
+						AddEvery(Gap.MinX(), Gap.MaxX(), FeatureShoreLineStep);
+					}
+					OutSpans.Emplace(Gap.MinX(), Gap.MaxX());
+					continue;
+				}
 				AddEvery(Gap.MinX(), Gap.StartX, FeatureBankColumnStep);
 				AddEvery(Gap.EndX(), Gap.MaxX(), FeatureBankColumnStep);
 				OutSpans.Emplace(Gap.MinX(), Gap.StartX);
@@ -171,6 +197,34 @@ namespace
 					if (FromStart > 0.f && FromStart < SizeY)
 					{
 						Added.Add(FromStart);
+					}
+				}
+			}
+			// lane-water-features: rows every FeatureShoreLineStep across a pond's / the islets' reach, shore rings included.
+			for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
+			{
+				TArray<FVector2D, TInlineAllocator<8>> Reaches;
+				if (Gap.Shape == ETerrainWaterShape::Pond)
+				{
+					Reaches.Emplace(-Gap.HalfWidthY - Gap.BankRun, Gap.HalfWidthY + Gap.BankRun);
+				}
+				else if (Gap.Shape == ETerrainWaterShape::Islets)
+				{
+					for (const FBox2D& Islet : Gap.Islets)
+					{
+						Reaches.Emplace(Islet.Min.Y - Gap.BankRun, Islet.Max.Y + Gap.BankRun);
+					}
+				}
+				for (const FVector2D& Reach : Reaches)
+				{
+					const int32 Count = FMath::Max(1, FMath::CeilToInt((Reach.Y - Reach.X) / FeatureShoreLineStep));
+					for (int32 K = 0; K <= Count; ++K)
+					{
+						const float FromStart = Corridor.CenterY + FMath::Lerp(Reach.X, Reach.Y, float(K) / Count) + HalfY;
+						if (FromStart > 0.f && FromStart < SizeY && !Added.ContainsByPredicate([FromStart](float A) { return FMath::Abs(A - FromStart) < FeatureShoreLineStep * 0.4f; }))
+						{
+							Added.Add(FromStart);
+						}
 					}
 				}
 			}
@@ -225,6 +279,11 @@ namespace
 			}
 			for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
 			{
+				// lane-water-features: ponds and islets take sand/grass/rock from height and steepness, like the main coast.
+				if (Gap.Shape != ETerrainWaterShape::Channel)
+				{
+					continue;
+				}
 				const float Past = FMath::Max(Gap.MinX() - PX, PX - Gap.MaxX());
 				E = FMath::Max(E, 1.f - FMath::SmoothStep(0.f, CliffRockFadeLow, Past));
 			}
@@ -458,7 +517,7 @@ FTerrainGrid ATerrainGenerator::MakeGrid() const
 	{
 		TArray<float> FeatureXs;
 		TArray<FVector2D> FeatureSpans;
-		AddFeatureColumns(Corridors, FeatureXs, FeatureSpans);
+		AddFeatureColumns(Corridors, Grid.StepX, SizeX * 0.5f, FeatureXs, FeatureSpans);
 		if (!FeatureXs.IsEmpty())
 		{
 			Grid.InsertColumns(FeatureXs, SizeX, FMath::Min(FeatureSpireLineStep, FeatureBankColumnStep) * 0.4f, FeatureSpans);
@@ -546,6 +605,11 @@ uint32 ATerrainGenerator::MakeGridKey() const
 		for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
 		{
 			Key = HashCombine(Key, HashCombine(GetTypeHash(Gap.StartX), HashCombine(GetTypeHash(Gap.Width), GetTypeHash(Gap.BankRun))));
+			Key = HashCombine(Key, HashCombine(GetTypeHash(uint8(Gap.Shape)), GetTypeHash(Gap.HalfWidthY)));
+			for (const FBox2D& Islet : Gap.Islets)
+			{
+				Key = HashCombine(Key, HashCombine(GetTypeHash(Islet.Min), GetTypeHash(Islet.Max)));
+			}
 		}
 	}
 	return Key;
