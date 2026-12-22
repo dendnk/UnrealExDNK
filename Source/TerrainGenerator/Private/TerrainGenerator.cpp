@@ -178,6 +178,18 @@ namespace
 				OutSpans.Emplace(Gap.MinX(), Gap.StartX);
 				OutSpans.Emplace(Gap.EndX(), Gap.MaxX());
 			}
+			for (const FTerrainWaterGap& Pond : Corridor.SceneryPonds)
+			{
+				if (LatticeStepX > 0.f)
+				{
+					AddOnLattice(Pond.MinX(), Pond.MaxX(), FeatureShoreLineStep);
+				}
+				else
+				{
+					AddEvery(Pond.MinX(), Pond.MaxX(), FeatureShoreLineStep);
+				}
+				OutSpans.Emplace(Pond.MinX(), Pond.MaxX());
+			}
 		}
 	}
 
@@ -201,15 +213,11 @@ namespace
 					}
 				}
 			}
-			// lane-water-features: rows every FeatureShoreLineStep across a pond's / the islets' reach, shore rings included.
+			// lane-water-features: rows every FeatureShoreLineStep across the islets' reach, shore rings included.
 			for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
 			{
 				TArray<FVector2D, TInlineAllocator<8>> Reaches;
-				if (Gap.Shape == ETerrainWaterShape::Pond)
-				{
-					Reaches.Emplace(-Gap.HalfWidthY - Gap.BankRun, Gap.HalfWidthY + Gap.BankRun);
-				}
-				else if (Gap.Shape == ETerrainWaterShape::Islets)
+				if (Gap.Shape == ETerrainWaterShape::Islets)
 				{
 					// One reach over every islet and its blob, so all islets share the same rows.
 					FVector2D Reach(0.f, 0.f);
@@ -240,6 +248,33 @@ namespace
 						}
 					}
 				}
+			}
+			// off-lane-ponds: rows over every pond and its banks on a sub-lattice of the regular rows, so ponds side by side
+			// share theirs instead of each adding its own.
+			const float RowStep = Grid.StepY > 0.f ? Grid.StepY / FMath::Max(1, FMath::CeilToInt(Grid.StepY / FeatureShoreLineStep)) : FeatureShoreLineStep;
+			auto AddPondRows = [&](const FTerrainWaterGap& Pond)
+			{
+				const FVector2D Reach = FTerrainHeightField::PondReachY(Pond) + FVector2D(-Pond.BankRun, Pond.BankRun);
+				const int32 Last = FMath::CeilToInt((Corridor.CenterY + Reach.Y + HalfY) / RowStep);
+				for (int32 J = FMath::FloorToInt((Corridor.CenterY + Reach.X + HalfY) / RowStep); J <= Last; ++J)
+				{
+					const float FromStart = J * RowStep;
+					if (FromStart > 0.f && FromStart < SizeY && !Added.ContainsByPredicate([FromStart, RowStep](float A) { return FMath::Abs(A - FromStart) < RowStep * 0.4f; }))
+					{
+						Added.Add(FromStart);
+					}
+				}
+			};
+			for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
+			{
+				if (Gap.Shape == ETerrainWaterShape::Pond)
+				{
+					AddPondRows(Gap);
+				}
+			}
+			for (const FTerrainWaterGap& Pond : Corridor.SceneryPonds)
+			{
+				AddPondRows(Pond);
 			}
 		}
 		if (Added.IsEmpty() || Grid.NumY < 2)
@@ -328,6 +363,37 @@ namespace
 	constexpr float ShoreMaskLandRange = 200.f;
 	constexpr float ShoreMaskDepthRange = 1000.f + ShoreMaskLandRange;
 
+	uint8 ShoreMaskTexel(float Depth)
+	{
+		return static_cast<uint8>(FMath::RoundToInt(255.f * (1.f - FMath::Clamp((Depth + ShoreMaskLandRange) / ShoreMaskDepthRange, 0.f, 1.f))));
+	}
+
+	UTexture2D* MakeShoreMaskTexture(int32 Width, int32 Height, const TArray<uint8>& Pixels)
+	{
+		UTexture2D* Mask = UTexture2D::CreateTransient(Width, Height, PF_G8, NAME_None, Pixels);
+		if (Mask)
+		{
+			Mask->SRGB = false;
+			Mask->Filter = TF_Bilinear;
+			Mask->AddressX = TA_Clamp;
+			Mask->AddressY = TA_Clamp;
+			Mask->UpdateResource();
+		}
+		return Mask;
+	}
+
+	/** A transient instance of the water material reading Mask over the world rectangle at Min, Size. */
+	UMaterialInstanceDynamic* MakeWaterInstance(UMaterialInterface* Material, UObject* Outer, UTexture2D* Mask, const FVector2D& Min, const FVector2D& Size)
+	{
+		UMaterialInstanceDynamic* Instance = UMaterialInstanceDynamic::Create(Material, Outer);
+		Instance->SetFlags(RF_Transient);
+		Instance->SetTextureParameterValue(TEXT("ShoreMask"), Mask);
+		Instance->SetVectorParameterValue(TEXT("ShoreMaskBounds"), FLinearColor(Min.X, Min.Y, 1.f / Size.X, 1.f / Size.Y));
+		Instance->SetScalarParameterValue(TEXT("ShoreMaskDepthRange"), ShoreMaskDepthRange);
+		Instance->SetScalarParameterValue(TEXT("ShoreMaskDepthOffset"), ShoreMaskLandRange);
+		return Instance;
+	}
+
 	/**
 	 * G8 mask over the ground rectangle: 1 - (depth + ShoreMaskLandRange) / ShoreMaskDepthRange, where depth is the
 	 * water above the ground (negative on land, down to -ShoreMaskLandRange; 0 in deep water). The ground slopes into
@@ -349,20 +415,72 @@ namespace
 			{
 				const float LocalX = -SizeX * 0.5f + (X + 0.5f) * SizeX / Width;
 				const float Depth = WaterLevel - FTerrainHeightField::SampleGrid(Heights, Grid, SizeX, SizeY, LocalX, LocalY);
-				Pixels[Y * Width + X] = static_cast<uint8>(FMath::RoundToInt(255.f * (1.f - FMath::Clamp((Depth + ShoreMaskLandRange) / ShoreMaskDepthRange, 0.f, 1.f))));
+				Pixels[Y * Width + X] = ShoreMaskTexel(Depth);
 			}
 		}
+		return MakeShoreMaskTexture(Width, Height, Pixels);
+	}
 
-		UTexture2D* Mask = UTexture2D::CreateTransient(Width, Height, PF_G8, NAME_None, Pixels);
-		if (Mask)
+	// off-lane-ponds REQ-4: beach this close to a pond's waterline is wet: nothing stands on it, cm.
+	constexpr float PondWetShore = 100.f;
+
+	// Pond mask texel, cm, and its most texels along a side.
+	constexpr float PondMaskTexel = 100.f;
+	constexpr int32 PondMaskMaxTexels = 128;
+	/** The mask's drop past the shelf, cm along the ground per cm of depth. */
+	constexpr float PondMaskDropRun = 1.5f;
+
+	/**
+	 * off-lane-ponds: the same mask for one pond over its vertex range (local Min, Size), from the distance to its
+	 * waterline instead of the ground: the shore profile's beach and shelf, then a drop to the full depth range, so a pond
+	 * reads as deep water however shallow its bed had to stay.
+	 */
+	UTexture2D* BakePondMask(const FTerrainPondField& Ponds, int32 Index, const FTerrainGrid& Grid, float SizeX, float SizeY, const FVector2D& Min, const FVector2D& Size)
+	{
+		constexpr float ShelfDepth = 100.f;
+		const FTerrainPondField::FPond& Pond = Ponds.Ponds[Index];
+		const int32 Width = FMath::Clamp(FMath::CeilToInt(Size.X / PondMaskTexel), 4, PondMaskMaxTexels);
+		const int32 Height = FMath::Clamp(FMath::CeilToInt(Size.Y / PondMaskTexel), 4, PondMaskMaxTexels);
+		// Ground outside the shore ring counts as its outer edge: no jump to interpolate across.
+		auto ShoreAt = [&](int32 X, int32 Y)
 		{
-			Mask->SRGB = false;
-			Mask->Filter = TF_Bilinear;
-			Mask->AddressX = TA_Clamp;
-			Mask->AddressY = TA_Clamp;
-			Mask->UpdateResource();
+			const int32 V = Y * Grid.NumX + X;
+			return Ponds.PondIndex[V] == Index ? FMath::Min(Ponds.ShoreDistance[V], Pond.BankRun) : Pond.BankRun;
+		};
+		TArray<uint8> Pixels;
+		Pixels.SetNumUninitialized(Width * Height);
+		for (int32 Y = 0; Y < Height; ++Y)
+		{
+			const float FY = Grid.RowAt(Min.Y + (Y + 0.5f) * Size.Y / Height, SizeY);
+			const int32 Y0 = FMath::Clamp(FMath::FloorToInt(FY), 0, Grid.NumY - 2);
+			for (int32 X = 0; X < Width; ++X)
+			{
+				const float FX = Grid.ColumnAt(Min.X + (X + 0.5f) * Size.X / Width, SizeX);
+				const int32 X0 = FMath::Clamp(FMath::FloorToInt(FX), 0, Grid.NumX - 2);
+				const float S = FMath::BiLerp(ShoreAt(X0, Y0), ShoreAt(X0 + 1, Y0), ShoreAt(X0, Y0 + 1), ShoreAt(X0 + 1, Y0 + 1), FX - X0, FY - Y0);
+				float Depth;
+				if (S >= 0.f)
+				{
+					Depth = -Pond.BeachHeight * S / FMath::Max(Pond.BeachRun, 1.f);
+				}
+				else
+				{
+					Depth = -S < Pond.ShelfRun ? ShelfDepth * -S / Pond.ShelfRun : ShelfDepth + (-S - Pond.ShelfRun) / PondMaskDropRun;
+				}
+				Pixels[Y * Width + X] = ShoreMaskTexel(Depth);
+			}
 		}
-		return Mask;
+		return MakeShoreMaskTexture(Width, Height, Pixels);
+	}
+
+	/** Water a corridor's Ponds field must cover: any lane or scenery pond. */
+	bool HasPondShapes(TConstArrayView<FTerrainCorridor> Corridors)
+	{
+		return Algo::AnyOf(Corridors, [](const FTerrainCorridor& Corridor)
+		{
+			return !Corridor.SceneryPonds.IsEmpty()
+				|| Corridor.WaterGaps.ContainsByPredicate([](const FTerrainWaterGap& Gap) { return Gap.Shape == ETerrainWaterShape::Pond; });
+		});
 	}
 }
 
@@ -615,7 +733,7 @@ uint32 ATerrainGenerator::MakeGridKey() const
 		{
 			Key = HashCombine(Key, HashCombine(GetTypeHash(Spire.X), HashCombine(GetTypeHash(Spire.BaseRadius), GetTypeHash(Spire.YSquash))));
 		}
-		for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
+		auto AddGap = [&Key, &Corridor](const FTerrainWaterGap& Gap)
 		{
 			Key = HashCombine(Key, HashCombine(GetTypeHash(Gap.StartX), HashCombine(GetTypeHash(Gap.Width), GetTypeHash(Gap.BankRun))));
 			Key = HashCombine(Key, HashCombine(GetTypeHash(uint8(Gap.Shape)), GetTypeHash(Gap.HalfWidthY)));
@@ -629,6 +747,15 @@ uint32 ATerrainGenerator::MakeGridKey() const
 			}
 			// The caps' length, and with it the shore columns' range, follows the land width.
 			Key = HashCombine(Key, HashCombine(GetTypeHash(Gap.CapShare), HashCombine(GetTypeHash(Corridor.LandPlusY), GetTypeHash(Corridor.LandMinusY))));
+		};
+		for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
+		{
+			AddGap(Gap);
+		}
+		Key = HashCombine(Key, GetTypeHash(Corridor.SceneryPonds.Num()));
+		for (const FTerrainWaterGap& Pond : Corridor.SceneryPonds)
+		{
+			AddGap(Pond);
 		}
 	}
 	return Key;
@@ -662,10 +789,10 @@ void ATerrainGenerator::GenerateGround()
 	UpdateWater();
 }
 
-void ATerrainGenerator::GenerateGround(TArray<float>&& PrebuiltHeights)
+void ATerrainGenerator::GenerateGround(TArray<float>&& PrebuiltHeights, FTerrainPondField&& PrebuiltPonds)
 {
 	GenerateTimings = FTerrainGenerateTimings();
-	BuildGroundMesh(/*bUpdateDarkness*/ false, &PrebuiltHeights);
+	BuildGroundMesh(/*bUpdateDarkness*/ false, &PrebuiltHeights, &PrebuiltPonds);
 	UpdateWater();
 }
 
@@ -677,12 +804,23 @@ bool ATerrainGenerator::HasGroundCollision() const
 	}
 	// Until an async cook finishes, the component has no collision shapes and the trace misses.
 	const FVector Centre = GetActorLocation();
-	FHitResult Hit;
-	return Ground->LineTraceComponent(Hit, Centre + FVector(0.f, 0.f, 1.0e6f), Centre - FVector(0.f, 0.f, 1.0e6f),
-		FCollisionQueryParams(SCENE_QUERY_STAT(TerrainGroundCollisionReady)));
+	auto IsCooked = [](UProceduralMeshComponent& Component, const FVector& Through)
+	{
+		FHitResult Hit;
+		return Component.LineTraceComponent(Hit, Through + FVector(0.f, 0.f, 1.0e6f), Through - FVector(0.f, 0.f, 1.0e6f),
+			FCollisionQueryParams(SCENE_QUERY_STAT(TerrainGroundCollisionReady)));
+	};
+	for (int32 Index = 0; Index < PondSurfaces.Num() && Ponds.Ponds.IsValidIndex(Index); ++Index)
+	{
+		if (IsValid(PondSurfaces[Index]) && !IsCooked(*PondSurfaces[Index], Centre + FVector(Ponds.Ponds[Index].Centre, 0.f)))
+		{
+			return false;
+		}
+	}
+	return IsCooked(*Ground, Centre);
 }
 
-void ATerrainGenerator::BuildGroundMesh(bool bUpdateDarkness, TArray<float>* PrebuiltHeights)
+void ATerrainGenerator::BuildGroundMesh(bool bUpdateDarkness, TArray<float>* PrebuiltHeights, FTerrainPondField* PrebuiltPonds)
 {
 	SpawnStream.Initialize(Seed);
 	Ground->bUseAsyncCooking = bAsyncCollisionCooking;
@@ -691,6 +829,7 @@ void ATerrainGenerator::BuildGroundMesh(bool bUpdateDarkness, TArray<float>* Pre
 	if (TerrainType == ETerrainType::WaterOnly)
 	{
 		Heights.Reset();
+		Ponds.Reset();
 		NumX = NumY = 0;
 		StepX = StepY = 0.f;
 		return;
@@ -704,13 +843,21 @@ void ATerrainGenerator::BuildGroundMesh(bool bUpdateDarkness, TArray<float>* Pre
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(TerrainGenerator_HeightField);
 		FStageTimer Timer(GenerateTimings.HeightFieldMs);
-		if (PrebuiltHeights != nullptr && PrebuiltHeights->Num() == Grid.NumX * Grid.NumY)
+		const int32 NumHeights = Grid.NumX * Grid.NumY;
+		// Ponds whose field didn't come along would be dry holes: build again.
+		const bool bPondsMatch = !HasPondShapes(Corridors) || (PrebuiltPonds != nullptr && PrebuiltPonds->PondIndex.Num() == NumHeights);
+		if (PrebuiltHeights != nullptr && PrebuiltHeights->Num() == NumHeights && bPondsMatch)
 		{
 			Heights = MoveTemp(*PrebuiltHeights);
+			Ponds.Reset();
+			if (PrebuiltPonds != nullptr && PrebuiltPonds->PondIndex.Num() == NumHeights)
+			{
+				Ponds = MoveTemp(*PrebuiltPonds);
+			}
 		}
 		else
 		{
-			FTerrainHeightField::Build(MakeHeightParams(), Grid, Heights);
+			FTerrainHeightField::Build(MakeHeightParams(), Grid, Heights, &Ponds);
 		}
 	}
 	const double ArraysStart = FPlatformTime::Seconds();
@@ -811,7 +958,15 @@ void ATerrainGenerator::BuildGroundMesh(bool bUpdateDarkness, TArray<float>* Pre
 			UV0.Add(FVector2D(PX, PY) / UVTileSize);
 			// R = height above water [0..1], G = steepness [0..1]: blend sand/grass/rock in the material.
 			// B = darkness [0..1], filled in by UpdateGroundDarkness below. A = 1 - path mask (1 = no path).
-			const float HeightAlpha = MaxHeight > 0.f ? FMath::Clamp((PZ - WaterLevel) / MaxHeight, 0.f, 1.f) : 0.f;
+			float AboveWater = PZ - WaterLevel;
+			const int32 V = Y * NumX + X;
+			if (!Ponds.IsEmpty() && Ponds.PondIndex[V] >= 0)
+			{
+				// off-lane-ponds: a pond's beach is as sandy as the coast's; its bank blends back to the height above the sea.
+				const FTerrainPondField::FPond& Pond = Ponds.Ponds[Ponds.PondIndex[V]];
+				AboveWater = FMath::Lerp(PZ - Pond.Level, AboveWater, FMath::SmoothStep(Pond.BeachRun, Pond.BankRun, Ponds.ShoreDistance[V]));
+			}
+			const float HeightAlpha = MaxHeight > 0.f ? FMath::Clamp(AboveWater / MaxHeight, 0.f, 1.f) : 0.f;
 			const float Path = PathCorridor ? FTerrainHeightField::PathWeight(*PathCorridor, PathHalfWidth, PX, PY) : 0.f;
 			float SteepZ = Normal.Z;
 			if (CliffSide[X] != 0)
@@ -903,15 +1058,8 @@ void ATerrainGenerator::UpdateWater()
 	{
 		if (UTexture2D* Mask = BakeShoreMask(Heights, GetGrid(), SizeX, SizeY, WaterLevel))
 		{
-			UMaterialInstanceDynamic* Instance = UMaterialInstanceDynamic::Create(WaterMaterial, this);
-			Instance->SetFlags(RF_Transient);
-			const FVector Origin = GetActorLocation();
-			Instance->SetTextureParameterValue(TEXT("ShoreMask"), Mask);
-			Instance->SetVectorParameterValue(TEXT("ShoreMaskBounds"),
-				FLinearColor(Origin.X - SizeX * 0.5f, Origin.Y - SizeY * 0.5f, 1.f / SizeX, 1.f / SizeY));
-			Instance->SetScalarParameterValue(TEXT("ShoreMaskDepthRange"), ShoreMaskDepthRange);
-			Instance->SetScalarParameterValue(TEXT("ShoreMaskDepthOffset"), ShoreMaskLandRange);
-			Material = Instance;
+			const FVector2D Size(SizeX, SizeY);
+			Material = MakeWaterInstance(WaterMaterial, this, Mask, FVector2D(GetActorLocation()) - Size * 0.5, Size);
 		}
 	}
 	if (Material)
@@ -922,6 +1070,86 @@ void ATerrainGenerator::UpdateWater()
 	WaterFloor->SetRelativeLocation(FVector(0.f, 0.f, WaterLevel - WaterFloorThickness * 0.5f));
 	WaterFloor->SetBoxExtent(FVector(WaterSize * 0.5f, WaterSize * 0.5f, WaterFloorThickness * 0.5f));
 	WaterFloor->SetCollisionEnabled(bWater ? ECollisionEnabled::QueryAndPhysics : ECollisionEnabled::NoCollision);
+
+	UpdatePonds();
+}
+
+void ATerrainGenerator::UpdatePonds()
+{
+	for (UProceduralMeshComponent* Surface : PondSurfaces)
+	{
+		if (IsValid(Surface))
+		{
+			Surface->DestroyComponent();
+		}
+	}
+	PondSurfaces.Reset();
+	if (!bWater || Ponds.IsEmpty() || Ponds.PondIndex.Num() != NumX * NumY)
+	{
+		return;
+	}
+
+	const FTerrainGrid& Grid = GetGrid();
+	const float WaterSize = FMath::Max(SizeX, SizeY) * WaterExtent;
+	for (int32 Index = 0; Index < Ponds.Ponds.Num(); ++Index)
+	{
+		const FTerrainPondField::FPond& Pond = Ponds.Ponds[Index];
+		// The ground's own cells, so the two meet on the waterline.
+		TArray<FVector> Vertices;
+		TArray<FVector> Normals;
+		TArray<FVector2D> UV0;
+		TArray<FProcMeshTangent> Tangents;
+		TArray<int32> Triangles;
+		TMap<int32, int32> VertexOf;
+		auto Vertex = [&](int32 X, int32 Y)
+		{
+			if (const int32* Found = VertexOf.Find(Y * NumX + X))
+			{
+				return *Found;
+			}
+			const FVector P(Grid.ColumnX(X, SizeX), Grid.RowY(Y, SizeY), Pond.Level);
+			Normals.Add(FVector::UpVector);
+			// Same mapping as the sea plane's 0..1 over WaterSize.
+			UV0.Add(FVector2D(P) / WaterSize + FVector2D(0.5, 0.5));
+			Tangents.Add(FProcMeshTangent(1.f, 0.f, 0.f));
+			return VertexOf.Add(Y * NumX + X, Vertices.Add(P));
+		};
+		for (int32 Y = Pond.Min.Y; Y < Pond.Max.Y; ++Y)
+		{
+			for (int32 X = Pond.Min.X; X < Pond.Max.X; ++X)
+			{
+				if (Ponds.PondOfCell(Grid, X, Y) == Index)
+				{
+					const int32 V0 = Vertex(X, Y);
+					const int32 V1 = Vertex(X + 1, Y);
+					const int32 V2 = Vertex(X, Y + 1);
+					const int32 V3 = Vertex(X + 1, Y + 1);
+					Triangles.Append({ V0, V2, V1, V1, V2, V3 });
+				}
+			}
+		}
+
+		UProceduralMeshComponent* Surface = NewObject<UProceduralMeshComponent>(this,
+			MakeUniqueObjectName(this, UProceduralMeshComponent::StaticClass(), TEXT("PondSurface")), RF_Transient);
+		Surface->bUseAsyncCooking = bAsyncCollisionCooking;
+		Surface->SetCollisionProfileName(UCollisionProfile::BlockAll_ProfileName);
+		Surface->SetGenerateOverlapEvents(false);
+		Surface->SetCanEverAffectNavigation(false);
+		Surface->SetCastShadow(false);
+		Surface->ComponentTags.Add(TEXT("Water"));
+		Surface->SetupAttachment(Ground);
+		Surface->RegisterComponent();
+		Surface->CreateMeshSection_LinearColor(0, Vertices, Triangles, Normals, UV0, TArray<FLinearColor>(), Tangents, /*bCreateCollision*/ true);
+
+		if (WaterMaterial)
+		{
+			const FVector2D Min(Grid.ColumnX(Pond.Min.X, SizeX), Grid.RowY(Pond.Min.Y, SizeY));
+			const FVector2D Size = FVector2D(Grid.ColumnX(Pond.Max.X, SizeX), Grid.RowY(Pond.Max.Y, SizeY)) - Min;
+			UTexture2D* Mask = BakePondMask(Ponds, Index, Grid, SizeX, SizeY, Min, Size);
+			Surface->SetMaterial(0, Mask ? MakeWaterInstance(WaterMaterial, Surface, Mask, FVector2D(GetActorLocation()) + Min, Size) : WaterMaterial.Get());
+		}
+		PondSurfaces.Add(Surface);
+	}
 }
 
 void ATerrainGenerator::ClearDecorations()
@@ -1038,6 +1266,10 @@ void ATerrainGenerator::GenerateDecorations()
 	FTerrainDecorationGround GroundQuery;
 	GroundQuery.HeightAboveWater = [this](const FVector2D& P) { return LocalHeightAboveWater(P); };
 	GroundQuery.Normal = [this](const FVector2D& P) { return LocalNormal(P); };
+	if (bWater && !Ponds.IsEmpty())
+	{
+		GroundQuery.Blocked = [this](const FVector2D& P, float Radius) { return Ponds.Touches(GetGrid(), SizeX, SizeY, P, Radius, PondWetShore); };
+	}
 	GroundQuery.WaterZ = WaterLevel;
 	GroundQuery.bHasWater = bWater;
 
@@ -1138,7 +1370,29 @@ float ATerrainGenerator::GetHeightAt(FVector2D WorldXY) const
 float ATerrainGenerator::GetSurfaceHeightAt(FVector2D WorldXY) const
 {
 	const float GroundZ = GetHeightAt(WorldXY);
-	return bWater ? FMath::Max(GroundZ, GetWaterZ()) : GroundZ;
+	const FVector Origin = GetActorLocation();
+	const FTerrainPondField::FPond* Pond = PondAt(WorldXY - FVector2D(Origin));
+	return bWater ? FMath::Max(GroundZ, Pond ? float(Origin.Z) + Pond->Level : GetWaterZ()) : GroundZ;
+}
+
+const FTerrainPondField::FPond* ATerrainGenerator::PondAt(const FVector2D& LocalXY) const
+{
+	if (!bWater || Ponds.IsEmpty() || Ponds.PondIndex.Num() != NumX * NumY
+		|| FMath::Abs(LocalXY.X) > SizeX * 0.5f || FMath::Abs(LocalXY.Y) > SizeY * 0.5f)
+	{
+		return nullptr;
+	}
+	const FTerrainGrid& Grid = GetGrid();
+	const int32 X = FMath::Min(FMath::FloorToInt(Grid.ColumnAt(LocalXY.X, SizeX)), NumX - 2);
+	const int32 Y = FMath::Min(FMath::FloorToInt(Grid.RowAt(LocalXY.Y, SizeY)), NumY - 2);
+	const int32 Index = Ponds.PondOfCell(Grid, X, Y);
+	return Index != INDEX_NONE ? &Ponds.Ponds[Index] : nullptr;
+}
+
+bool ATerrainGenerator::IsNearPond(FVector2D WorldXY, float Radius) const
+{
+	return bWater && Ponds.PondIndex.Num() == NumX * NumY
+		&& Ponds.Touches(GetGrid(), SizeX, SizeY, WorldXY - FVector2D(GetActorLocation()), Radius, PondWetShore);
 }
 
 bool ATerrainGenerator::IsLand(FVector2D WorldXY, float MinHeightAboveWater) const
@@ -1147,6 +1401,9 @@ bool ATerrainGenerator::IsLand(FVector2D WorldXY, float MinHeightAboveWater) con
 	{
 		return false;
 	}
-	return GetHeightAt(WorldXY) - GetWaterZ() >= MinHeightAboveWater;
+	const FVector Origin = GetActorLocation();
+	const float GroundZ = GetHeightAt(WorldXY);
+	const FTerrainPondField::FPond* Pond = PondAt(WorldXY - FVector2D(Origin));
+	return GroundZ - GetWaterZ() >= MinHeightAboveWater && (Pond == nullptr || GroundZ > Origin.Z + Pond->Level);
 }
 

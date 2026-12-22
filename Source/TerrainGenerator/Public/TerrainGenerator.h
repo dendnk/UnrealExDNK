@@ -239,12 +239,13 @@ public:
 
 	/**
 	 * GenerateGround() on heights the caller already built with FTerrainHeightField::Build(MakeHeightParams(), MakeGrid())
-	 * (HeliAce's seed check, island-coastline-rebuild T11), so the height field isn't built twice. Heights of the wrong
-	 * size are ignored and the field is built as usual.
+	 * (HeliAce's seed check, island-coastline-rebuild T11), so the height field isn't built twice. PrebuiltPonds is the
+	 * pond field that Build gave with them. Heights of the wrong size, or without their ponds while the corridors have some,
+	 * are ignored and the field is built as usual.
 	 */
-	void GenerateGround(TArray<float>&& PrebuiltHeights);
+	void GenerateGround(TArray<float>&& PrebuiltHeights, FTerrainPondField&& PrebuiltPonds);
 
-	/** True once the ground can be traced against: its collision is cooked (or there is no ground to wait for). */
+	/** True once the ground and the ponds can be traced against: their collision is cooked (or there is nothing to wait for). */
 	bool HasGroundCollision() const;
 
 	/** Re-scatters decorations only (the ground must already be generated). */
@@ -259,17 +260,26 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Terrain")
 	float GetHeightAt(FVector2D WorldXY) const;
 
-	/** World Z of whatever is solid on top: the higher of the ground and (if there is water) the water surface. */
+	/** World Z of whatever is solid on top: the higher of the ground and (if there is water) the sea's or a pond's surface. */
 	UFUNCTION(BlueprintPure, Category = "Terrain")
 	float GetSurfaceHeightAt(FVector2D WorldXY) const;
 
-	/** True if the world XY point is dry land (above water by at least MinHeightAboveWater). Always false for WaterOnly. */
+	/** True if the world XY point is dry land: above the sea by at least MinHeightAboveWater and not in a pond. Always false for WaterOnly. */
 	UFUNCTION(BlueprintPure, Category = "Terrain")
 	bool IsLand(FVector2D WorldXY, float MinHeightAboveWater = 100.f) const;
 
-	/** World Z of the water surface. */
+	/** World Z of the sea's surface. */
 	UFUNCTION(BlueprintPure, Category = "Terrain")
 	float GetWaterZ() const;
+
+	/** True when a circle at a world XY point reaches a pond's water or wet shore (HeliAce off-lane-ponds). */
+	bool IsNearPond(FVector2D WorldXY, float Radius) const;
+
+	/** The ponds of the current ground (HeliAce off-lane-ponds), actor-local. Empty for saved terrains: ponds are run-time only. */
+	const FTerrainPondField& GetPonds() const { return Ponds; }
+
+	/** One water surface per pond, in GetPonds() order. */
+	const TArray<TObjectPtr<UProceduralMeshComponent>>& GetPondSurfaces() const { return PondSurfaces; }
 
 	/** The parameters Generate() feeds the height field with. */
 	FTerrainHeightParams MakeHeightParams() const;
@@ -304,8 +314,12 @@ protected:
 
 private:
 	/** bUpdateDarkness = false when the caller updates the ground darkness itself right after (Generate). */
-	void BuildGroundMesh(bool bUpdateDarkness = true, TArray<float>* PrebuiltHeights = nullptr);
+	void BuildGroundMesh(bool bUpdateDarkness = true, TArray<float>* PrebuiltHeights = nullptr, FTerrainPondField* PrebuiltPonds = nullptr);
 	void UpdateWater();
+	/** Rebuilds PondSurfaces from Ponds. */
+	void UpdatePonds();
+	/** The pond whose surface lies over a local XY point, nullptr = none (or no water). */
+	const FTerrainPondField::FPond* PondAt(const FVector2D& LocalXY) const;
 	void ClearDecorations();
 
 	/** Vertex colour B of the ground: baked occlusion plus a contact patch under every current decoration instance. */
@@ -327,6 +341,13 @@ private:
 	/** Solid water: BlockAll (WorldStatic, like Ground), top face at WaterLevel, active whenever bWater is on. */
 	UPROPERTY(VisibleAnywhere, Category = "Terrain")
 	TObjectPtr<UBoxComponent> WaterFloor;
+
+	/** Solid pond water: visible surface and collision (BlockAll, "Water" tag like WaterFloor) are the same triangles. */
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UProceduralMeshComponent>> PondSurfaces;
+
+	/** Levels and water of the ponds in Heights. */
+	FTerrainPondField Ponds;
 
 	UPROPERTY()
 	TArray<TObjectPtr<UHierarchicalInstancedStaticMeshComponent>> DecorationComponents;

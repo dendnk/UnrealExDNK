@@ -134,15 +134,72 @@ struct FIslandCoastInfo
 	float ClearStartX = 0.f;
 };
 
+/**
+ * The ponds of a height field (HeliAce off-lane-ponds): every pond lies at its own level, so the ground alone doesn't say
+ * where its water is. FTerrainHeightField::Build fills it next to the heights, same layout. Empty without ponds.
+ */
+struct TERRAINGENERATOR_API FTerrainPondField
+{
+	struct FPond
+	{
+		/** Water surface, local Z. */
+		float Level = 0.f;
+		/** Beside the lane (FTerrainCorridor::SceneryPonds), not one of the lane's own. */
+		bool bScenery = false;
+		/** Vertex ranges (inclusive) holding every vertex of this pond. */
+		FIntPoint Min = FIntPoint::ZeroValue;
+		FIntPoint Max = FIntPoint(-1, -1);
+		/** A point in the open water, local XY. */
+		FVector2D Centre = FVector2D::ZeroVector;
+		/** The shore profile, for the look of the water (depth by distance). */
+		float BeachRun = 0.f;
+		float ShelfRun = 0.f;
+		float BankRun = 0.f;
+		float BeachHeight = 0.f;
+	};
+
+	/** ShoreDistance of a vertex no pond shaped, cm. */
+	static constexpr float FarFromPonds = 10000.f;
+
+	TArray<FPond> Ponds;
+	/** Per vertex: signed distance to the pond's waterline, cm: + on land, - in the water. */
+	TArray<float> ShoreDistance;
+	/** Per vertex: the pond that shaped it, -1 = none. */
+	TArray<int8> PondIndex;
+
+	void Reset()
+	{
+		Ponds.Reset();
+		ShoreDistance.Reset();
+		PondIndex.Reset();
+	}
+	bool IsEmpty() const { return Ponds.IsEmpty(); }
+	/** Vertex V is in the water of pond Pond. */
+	bool IsWet(int32 V, int32 Pond) const { return PondIndex[V] == Pond && ShoreDistance[V] < 0.f; }
+	/** The pond whose surface has the grid cell from vertex (X, Y) to (X + 1, Y + 1): one with a wet corner. INDEX_NONE = none. */
+	int32 PondOfCell(const FTerrainGrid& Grid, int32 X, int32 Y) const;
+	/** True when a circle at local P comes closer than ShoreMargin to a pond's water. */
+	bool Touches(const FTerrainGrid& Grid, float SizeX, float SizeY, const FVector2D& P, float Radius, float ShoreMargin) const;
+};
+
 /** Pure height maths: no world, no components, so it can be tested headless. */
 struct TERRAINGENERATOR_API FTerrainHeightField
 {
 	/**
 	 * Fills OutHeights (row-major, Y * NumX + X) with heights relative to the actor.
 	 * Order: raw fBm -> island mask (Island only) -> corridors (clamp, slope limit, side cap).
-	 * WaterOnly gives an empty array.
+	 * WaterOnly gives an empty array. OutPonds: the ponds' levels and water, for the caller that draws them.
 	 */
-	static void Build(const FTerrainHeightParams& Params, const FTerrainGrid& Grid, TArray<float>& OutHeights);
+	static void Build(const FTerrainHeightParams& Params, const FTerrainGrid& Grid, TArray<float>& OutHeights, FTerrainPondField* OutPonds = nullptr);
+
+	/**
+	 * HeliAce off-lane-ponds: the lowest ground a pond lies in, cm above the water level: lower lane ground is raised to it,
+	 * so the pond is past its opaque depth and its bed still clears the sea.
+	 */
+	static constexpr float PondMinGround = 550.f;
+
+	/** Y range (min, max) of a pond's water outline, relative to the corridor's CenterY, shore ring not included. */
+	static FVector2D PondReachY(const FTerrainWaterGap& Pond);
 
 	/**
 	 * True when a grid cell splits along V0 -> V3 instead of V1 -> V2: the diagonal whose corners differ less in height,

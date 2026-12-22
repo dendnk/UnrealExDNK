@@ -165,6 +165,11 @@ struct FTerrainDecorationGround
 	TFunction<float(const FVector2D&)> HeightAboveWater;
 	/** Ground normal at a local XY point. */
 	TFunction<FVector(const FVector2D&)> Normal;
+	/**
+	 * Optional: true when a circle at a local XY point may not hold a decoration (HeliAce off-lane-ponds: a pond's water and
+	 * wet shore, which HeightAboveWater can't tell since ponds lie above the sea).
+	 */
+	TFunction<bool(const FVector2D&, float)> Blocked;
 	/** Local Z of the water level. */
 	float WaterZ = 0.f;
 	/** Whether the terrain has water; without it, entries may go below the water level (dry valleys). */

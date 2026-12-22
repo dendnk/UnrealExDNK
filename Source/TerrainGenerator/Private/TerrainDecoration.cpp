@@ -126,7 +126,8 @@ void FTerrainDecorationScatter::Scatter(const UTerrainDecorationSet& Set, TConst
 
 	const float StartX = FMath::Min(Lane.StartX, Lane.EndX);
 	const float EndX = FMath::Max(Lane.StartX, Lane.EndX);
-	// lane-water-features: ponds and islets aren't listed; the height-above-water test keeps decorations off their water.
+	// lane-water-features: ponds and islets aren't listed; the height-above-water test keeps decorations off the sea around
+	// islets, Ground.Blocked off ponds.
 	const TArray<FVector2D> Excursions = FTerrainHeightField::DecorationKeepOutZones(Lane);
 
 	FSpacingGrid Spacing;
@@ -258,6 +259,10 @@ void FTerrainDecorationScatter::Scatter(const UTerrainDecorationSet& Set, TConst
 				}
 
 				const FVector2D P(X, Lane.CenterY + Side * CentreDistance);
+				if (Ground.Blocked && Ground.Blocked(P, Radius))
+				{
+					continue;
+				}
 				// Grounded footprints are checked by their highest ground (some of it on land) and stand on their lowest.
 				float Height = Ground.HeightAboveWater(P);
 				float BaseHeight = Height;

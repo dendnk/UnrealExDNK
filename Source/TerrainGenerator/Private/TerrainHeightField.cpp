@@ -1036,17 +1036,15 @@ namespace
 	constexpr float WaterShelfDepth = 100.f;
 
 	/**
-	 * lane-water-features: the shore profile of a pond or an islet at signed distance S from the waterline (+ toward land,
-	 * - into the water), never above the ground H: ground past BankRun, eased down to the beach top, a dry beach down to
-	 * the waterline, a shallow shelf, then a <= 45 deg drop to the floor.
+	 * lane-water-features: the shore profile of a pond or an islet at signed distance S from the waterline at height Water
+	 * (+ toward land, - into the water): the ground H past BankRun, eased to the beach top, a dry beach down to the
+	 * waterline, a shallow shelf, then a <= 45 deg drop to the floor.
 	 */
-	float WaterShoreZ(const FTerrainHeightParams& Params, const FTerrainCorridor& Corridor, const FTerrainWaterGap& Gap, float S, float H)
+	float ShoreProfileZ(const FTerrainWaterGap& Gap, float S, float H, float Water, float BeachHeight, float Floor)
 	{
-		const float Water = Params.WaterLevel;
 		const float Bank = FMath::Max(Gap.BankRun, 100.f);
 		const float Beach = FMath::Clamp(Gap.BeachRun, 0.f, Bank - 50.f);
-		const float BeachTop = Water + FMath::Max(Corridor.BeachHeight, 0.f);
-		const float Floor = Water - FMath::Max(Gap.Depth, WaterShelfDepth);
+		const float BeachTop = Water + BeachHeight;
 		float Z;
 		if (S >= Bank)
 		{
@@ -1076,7 +1074,14 @@ namespace
 				Z = FMath::Lerp(Water - WaterShelfDepth, Floor, FMath::SmoothStep(0.f, 1.f, (Sea - Shelf) / Run));
 			}
 		}
-		return FMath::Min(H, Z);
+		return Z;
+	}
+
+	/** The islets' shore at the sea's level: only ever cuts into the ground H. */
+	float WaterShoreZ(const FTerrainHeightParams& Params, const FTerrainCorridor& Corridor, const FTerrainWaterGap& Gap, float S, float H)
+	{
+		return FMath::Min(H, ShoreProfileZ(Gap, S, H, Params.WaterLevel, FMath::Max(Corridor.BeachHeight, 0.f),
+			Params.WaterLevel - FMath::Max(Gap.Depth, WaterShelfDepth)));
 	}
 
 	/** lane-water-features-findings: outline noise of an islet's blob / of a cap, as a share of its X semi-axis. */
@@ -1130,6 +1135,21 @@ namespace
 		const float HalfLand = 0.5f * (Corridor.LandPlusY + Corridor.LandMinusY);
 		return FVector2D(FMath::Max(Gap.CapShare * FMath::Max(Land, HalfLand), 0.f), FMath::Max(Reach, 100.f));
 	}
+
+	// off-lane-ponds: how a pond meets uneven ground. Its water only covers ground up to PondCut above and PondFill below the
+	// beach top (the ground it was levelled to); past that the waterline follows the terrain, PondHeightToDistance cm of
+	// shore distance per cm of height.
+	constexpr float PondCut = 200.f;
+	constexpr float PondFill = 100.f;
+	constexpr float PondHeightToDistance = 3.f;
+	/** The bed stays this far above the sea, so the sea plane never shows in a pond and it counts as dry land, cm. */
+	constexpr float PondBedClearance = 110.f;
+	/** Dry ground right beside a pond's surface is at least this far above it, cm. */
+	constexpr float PondRim = 5.f;
+	/** The shelf takes at most this share of the way from the waterline to a pond's deepest point, so a small one gets deep too. */
+	constexpr float PondShelfShare = 0.3f;
+	/** Share of the ground in a scenery pond's outline that may lie lower than the ground it is levelled to. */
+	constexpr float PondLowShare = 0.25f;
 
 	/** lane-water-features: the waterline of a Pond or Islets gap as a distance field, built once per gap. */
 	struct FWaterShore
@@ -1219,13 +1239,15 @@ namespace
 			const FVector2D BlobCentre = Shape.Blob.GetCenter();
 			const FVector2D Semi = FVector2D::Max(Shape.Blob.GetExtent(), FVector2D(100.f, 100.f));
 			const float T = FMath::Clamp((P.Y - BlobCentre.Y) / Semi.Y, -1.f, 1.f);
-			const float LaneT = FMath::Clamp(-BlobCentre.Y / Semi.Y, -1.f, 1.f);
+			// A blob beside the lane (a scenery pond) has no point on it: skewed around its own centre, free of the lane's limit.
+			const bool bOnLane = FMath::Abs(BlobCentre.Y) <= Semi.Y;
+			const float LaneT = bOnLane ? -BlobCentre.Y / Semi.Y : 0.f;
 			const float DX = P.X - (BlobCentre.X + Shape.Skew * (T - LaneT));
 			const float Axis = Semi.X * (1.f + IsletNoise * (DX >= 0.f ? Islet.Right : Islet.Left).At(T));
 			const float BlobS = -EllipseDistance(DX, P.Y - BlobCentre.Y, Axis, Semi.Y);
 			const float Joined = -FIslandRunIn::SmoothMin(-BoxS, -BlobS, IsletJoin);
 			// Never longer than the lane box on the lane, never further than Overhang past it beside the lane.
-			const float Ease = FMath::SmoothStep(0.f, 1.f, (float(FMath::Abs(P.Y)) - Corridor.HalfWidth) / IsletOverhangEase);
+			const float Ease = bOnLane ? FMath::SmoothStep(0.f, 1.f, (float(FMath::Abs(P.Y)) - Corridor.HalfWidth) / IsletOverhangEase) : 1.f;
 			const float Limit = Half.X + Shape.Overhang * Ease - FMath::Abs(P.X - Centre.X);
 			return FMath::Min(Joined, Limit);
 		}
@@ -1237,6 +1259,11 @@ namespace
 			const FVector2D P(PX, PY - Corridor.CenterY);
 			if (Gap.Shape == ETerrainWaterShape::Pond)
 			{
+				if (!Islets.IsEmpty())
+				{
+					// An islet turned inside out: water inside its outline.
+					return -IsletDistance(Islets[0], P);
+				}
 				const FVector2D Half(FMath::Max(Gap.Width, 100.f) * 0.5f, FMath::Max(Gap.HalfWidthY, 100.f));
 				return RoundedBoxDistance(P, FVector2D(Gap.StartX + Half.X, 0.f), Half, WaterShapeRoundness * FMath::Min(Half.X, Half.Y));
 			}
@@ -1272,6 +1299,10 @@ namespace
 		const float HalfY = Params.SizeY * 0.5f;
 		for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
 		{
+			if (Gap.Shape == ETerrainWaterShape::Pond)
+			{
+				continue; // ApplyPonds
+			}
 			if (Gap.Shape != ETerrainWaterShape::Channel)
 			{
 				const FWaterShore Shore(Corridor, Gap);
@@ -1314,6 +1345,290 @@ namespace
 		}
 	}
 
+	/**
+	 * Distance of every vertex with Stop < 0 to the line where Stop crosses 0, cm (at least 1): the crossing is interpolated
+	 * on the edges beside it, then carried on over the 8 neighbours. TNumericLimits::Max when nothing stops the water.
+	 */
+	TArray<float> DistanceToStop(const TArray<float>& Stop, const FTerrainGrid& Grid, const FTerrainHeightParams& Params, const FIntPoint& Min, int32 NumX, int32 NumY)
+	{
+		TArray<float> Distance;
+		Distance.Init(TNumericLimits<float>::Max(), Stop.Num());
+		TArray<float> Xs, Ys;
+		for (int32 X = 0; X < NumX; ++X)
+		{
+			Xs.Add(Grid.ColumnX(Min.X + X, Params.SizeX));
+		}
+		for (int32 Y = 0; Y < NumY; ++Y)
+		{
+			Ys.Add(Grid.RowY(Min.Y + Y, Params.SizeY));
+		}
+		auto Relax = [&](int32 X, int32 Y, int32 DX, int32 DY)
+		{
+			const int32 NX = X + DX, NY = Y + DY;
+			const int32 I = Y * NumX + X;
+			if (NX < 0 || NX >= NumX || NY < 0 || NY >= NumY || Stop[I] >= 0.f)
+			{
+				return;
+			}
+			const int32 N = NY * NumX + NX;
+			const float Step = FMath::Sqrt(FMath::Square(Xs[NX] - Xs[X]) + FMath::Square(Ys[NY] - Ys[Y]));
+			if (Stop[N] >= 0.f)
+			{
+				Distance[I] = FMath::Min(Distance[I], FMath::Max(Step * Stop[I] / (Stop[I] - Stop[N]), 1.f));
+			}
+			else if (Distance[N] < TNumericLimits<float>::Max())
+			{
+				Distance[I] = FMath::Min(Distance[I], Distance[N] + Step);
+			}
+		};
+		constexpr int32 Around[4][2] = { { -1, 0 }, { -1, -1 }, { 0, -1 }, { 1, -1 } };
+		// All 8 neighbours in both passes: every crossing is known before it is carried on.
+		for (int32 Pass = 0; Pass < 2; ++Pass)
+		{
+			for (int32 K = 0; K < Stop.Num(); ++K)
+			{
+				const int32 I = Pass == 0 ? K : Stop.Num() - 1 - K;
+				for (const int32 (&Offset)[2] : Around)
+				{
+					Relax(I % NumX, I / NumX, Offset[0], Offset[1]);
+					Relax(I % NumX, I / NumX, -Offset[0], -Offset[1]);
+				}
+			}
+		}
+		return Distance;
+	}
+
+	/**
+	 * off-lane-ponds: one pond, after everything else on the ground. Its level comes from the ground it lies in (the lane is
+	 * flat there: PondLaneOffset; beside the lane a low percentile of the ground in the outline), the waterline follows the
+	 * terrain (PondCut / PondFill), and only the water connected to its centre stays. The shore profile fills as well as
+	 * cuts, so the downhill side gets a low bank. A pond whose centre is dry is left out, ground untouched.
+	 */
+	void ApplyPond(const FTerrainHeightParams& Params, const FTerrainGrid& Grid, const FTerrainCorridor& Corridor, const FTerrainWaterGap& Gap,
+		bool bScenery, TArray<float>& Heights, FTerrainPondField& Field)
+	{
+		if (Field.Ponds.Num() >= MAX_int8)
+		{
+			return;
+		}
+		const FWaterShore Shore(Corridor, Gap);
+		const float Bank = FMath::Max(Gap.BankRun, 100.f);
+		const float Beach = FMath::Clamp(Gap.BeachRun, 0.f, Bank - 50.f);
+		const float BeachHeight = FMath::Max(Corridor.BeachHeight, 0.f);
+		const FVector2D ReachY = FTerrainHeightField::PondReachY(Gap);
+
+		FTerrainPondField::FPond Pond;
+		Pond.bScenery = bScenery;
+		Pond.Min.X = FMath::FloorToInt(Grid.ColumnAt(Gap.MinX(), Params.SizeX));
+		Pond.Max.X = FMath::CeilToInt(Grid.ColumnAt(Gap.MaxX(), Params.SizeX));
+		Pond.Min.Y = FMath::FloorToInt(Grid.RowAt(Corridor.CenterY + ReachY.X - Bank, Params.SizeY));
+		Pond.Max.Y = FMath::CeilToInt(Grid.RowAt(Corridor.CenterY + ReachY.Y + Bank, Params.SizeY));
+		const int32 NumX = Pond.Max.X - Pond.Min.X + 1;
+		const int32 NumY = Pond.Max.Y - Pond.Min.Y + 1;
+		auto VertexOf = [&](int32 I) { return (Pond.Min.Y + I / NumX) * Grid.NumX + Pond.Min.X + I % NumX; };
+
+		// The outline, and the ground inside it.
+		TArray<float> S;
+		S.SetNumUninitialized(NumX * NumY);
+		TArray<float> Inside;
+		for (int32 I = 0; I < S.Num(); ++I)
+		{
+			int32 Unused = INDEX_NONE;
+			S[I] = Shore.Distance(Grid.ColumnX(Pond.Min.X + I % NumX, Params.SizeX), Grid.RowY(Pond.Min.Y + I / NumX, Params.SizeY), Unused);
+			if (S[I] < 0.f)
+			{
+				Inside.Add(Heights[VertexOf(I)]);
+			}
+		}
+		if (Inside.IsEmpty())
+		{
+			return;
+		}
+		Pond.Centre = FVector2D(Gap.StartX + Gap.Width * 0.5f, Corridor.CenterY);
+		float GroundZ;
+		if (bScenery)
+		{
+			Pond.Centre.Y += (ReachY.X + ReachY.Y) * 0.5f;
+			Inside.Sort();
+			GroundZ = Inside[FMath::FloorToInt((Inside.Num() - 1) * PondLowShare)];
+		}
+		else
+		{
+			GroundZ = FTerrainHeightField::SampleGrid(Heights, Grid, Params.SizeX, Params.SizeY, Pond.Centre.X, Pond.Centre.Y);
+		}
+		const float BeachTop = FMath::Max(GroundZ, Params.WaterLevel + FTerrainHeightField::PondMinGround);
+		Pond.Level = BeachTop - BeachHeight;
+
+		// Where the terrain stops the water: >= 0 on ground too high or too low to carry it. Heights only say on which side of
+		// that line a vertex lies; how deep the water is there follows from its distance to the line, as on the outline.
+		TArray<float> Stop;
+		Stop.SetNumUninitialized(S.Num());
+		for (int32 I = 0; I < S.Num(); ++I)
+		{
+			const float Above = Heights[VertexOf(I)] - BeachTop;
+			Stop[I] = FMath::Max(Above - PondCut, -Above - PondFill) * PondHeightToDistance;
+		}
+		const TArray<float> ToStop = DistanceToStop(Stop, Grid, Params, Pond.Min, NumX, NumY);
+		for (int32 I = 0; I < S.Num(); ++I)
+		{
+			S[I] = FMath::Max(S[I], Stop[I] >= 0.f ? Stop[I] : -ToStop[I]);
+		}
+
+		// Water connected to the centre; cut-off pockets turn into dry beach.
+		TBitArray<> Reached(false, S.Num());
+		const int32 CentreX = FMath::Clamp(FMath::RoundToInt(Grid.ColumnAt(Pond.Centre.X, Params.SizeX)) - Pond.Min.X, 0, NumX - 1);
+		const int32 CentreY = FMath::Clamp(FMath::RoundToInt(Grid.RowAt(Pond.Centre.Y, Params.SizeY)) - Pond.Min.Y, 0, NumY - 1);
+		TArray<int32> Stack = { CentreY * NumX + CentreX };
+		if (S[Stack[0]] >= 0.f)
+		{
+			return;
+		}
+		Reached[Stack[0]] = true;
+		while (!Stack.IsEmpty())
+		{
+			const int32 I = Stack.Pop(EAllowShrinking::No);
+			auto Visit = [&](bool bInside, int32 Next)
+			{
+				if (bInside && !Reached[Next] && S[Next] < 0.f)
+				{
+					Reached[Next] = true;
+					Stack.Add(Next);
+				}
+			};
+			Visit(I % NumX > 0, I - 1);
+			Visit(I % NumX < NumX - 1, I + 1);
+			Visit(I / NumX > 0, I - NumX);
+			Visit(I / NumX < NumY - 1, I + NumX);
+		}
+
+		int32 Deepest = Reached.Find(true);
+		for (TConstSetBitIterator<> It(Reached); It; ++It)
+		{
+			Deepest = S[It.GetIndex()] < S[Deepest] ? It.GetIndex() : Deepest;
+		}
+		// Between equally deep points the planned centre stays.
+		const int32 Planned = CentreY * NumX + CentreX;
+		if (S[Deepest] < S[Planned] - 1.f)
+		{
+			Pond.Centre = FVector2D(Grid.ColumnX(Pond.Min.X + Deepest % NumX, Params.SizeX), Grid.RowY(Pond.Min.Y + Deepest / NumX, Params.SizeY));
+		}
+		FTerrainWaterGap Profile = Gap;
+		Profile.ShelfRun = FMath::Clamp(Gap.ShelfRun, 1.f, FMath::Max(-S[Deepest] * PondShelfShare, 1.f));
+
+		const int8 Index = int8(Field.Ponds.Num());
+		if (Field.PondIndex.Num() != Heights.Num())
+		{
+			Field.PondIndex.Init(-1, Heights.Num());
+			Field.ShoreDistance.Init(FTerrainPondField::FarFromPonds, Heights.Num());
+		}
+		const float Floor = FMath::Max(Pond.Level - FMath::Max(Gap.Depth, WaterShelfDepth), Params.WaterLevel + PondBedClearance);
+		for (int32 I = 0; I < S.Num(); ++I)
+		{
+			if (S[I] < 0.f && !Reached[I])
+			{
+				S[I] = Beach - S[I];
+			}
+			const int32 V = VertexOf(I);
+			// A vertex another pond already holds stays with it (the planner keeps ponds apart).
+			if (S[I] < Bank && Field.PondIndex[V] < 0)
+			{
+				Heights[V] = ShoreProfileZ(Profile, S[I], Heights[V], Pond.Level, BeachHeight, Floor);
+				Field.PondIndex[V] = Index;
+				Field.ShoreDistance[V] = S[I];
+			}
+		}
+		// The surface covers every cell with a wet corner (PondOfCell): no dry corner of one lies below it, also where steep
+		// ground takes the shore from wet to bank within one cell.
+		for (int32 Y = Pond.Min.Y; Y < Pond.Max.Y; ++Y)
+		{
+			for (int32 X = Pond.Min.X; X < Pond.Max.X; ++X)
+			{
+				const int32 V0 = Y * Grid.NumX + X;
+				const int32 Corners[] = { V0, V0 + 1, V0 + Grid.NumX, V0 + Grid.NumX + 1 };
+				if (Algo::AnyOf(Corners, [&](int32 V) { return Field.IsWet(V, Index); }))
+				{
+					for (const int32 V : Corners)
+					{
+						if (!Field.IsWet(V, Index))
+						{
+							Heights[V] = FMath::Max(Heights[V], Pond.Level + PondRim);
+						}
+					}
+				}
+			}
+		}
+		Pond.BeachRun = Beach;
+		Pond.ShelfRun = Profile.ShelfRun;
+		Pond.BankRun = Bank;
+		Pond.BeachHeight = BeachHeight;
+		Field.Ponds.Add(Pond);
+	}
+
+	/**
+	 * off-lane-ponds REQ-8: height offset per column that levels the lane's smooth profile over every lane pond (shore rings
+	 * included) and returns to it at MaxSlopeDeg. It goes on top of the run-in like the cliffs' steps and is exactly 0
+	 * outside [EndsX.X, EndsX.Y] (the run-in ends), so the run-ins never move. Level across cliff zones and across the ponds
+	 * levelled before, so a face keeps its rise and a pond its flat ground. Empty without lane ponds.
+	 */
+	TArray<float> PondLaneOffset(const FTerrainHeightParams& Params, const FTerrainGrid& Grid, const FTerrainCorridor& Corridor,
+		TConstArrayView<float> Smooth, TConstArrayView<float> Profile, const FVector2D& EndsX)
+	{
+		TArray<float> Offset;
+		TArray<FVector2D> Level;
+		for (const FTerrainCliff& Cliff : Corridor.Cliffs)
+		{
+			Level.Add(FTerrainHeightField::CliffZone(Corridor, Cliff));
+		}
+		const float MaxSlope = FMath::Tan(FMath::DegreesToRadians(FMath::Clamp(Corridor.MaxSlopeDeg, 0.f, 89.f)));
+		for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
+		{
+			if (Gap.Shape != ETerrainWaterShape::Pond)
+			{
+				continue;
+			}
+			if (Offset.IsEmpty())
+			{
+				Offset.Init(0.f, Grid.NumX);
+			}
+			const int32 First = FMath::FloorToInt(Grid.ColumnAt(Gap.MinX(), Params.SizeX));
+			const int32 Last = FMath::CeilToInt(Grid.ColumnAt(Gap.MaxX(), Params.SizeX));
+			// Walking distance from the pond's range, level stretches not counted.
+			TArray<float> Reach;
+			Reach.Init(0.f, Grid.NumX);
+			auto Length = [&](int32 X)
+			{
+				const float A = Grid.ColumnX(X, Params.SizeX);
+				const float B = Grid.ColumnX(X + 1, Params.SizeX);
+				return Level.ContainsByPredicate([A, B](const FVector2D& Zone) { return A < Zone.Y - 0.01f && B > Zone.X + 0.01f; }) ? 0.f : B - A;
+			};
+			for (int32 X = Last + 1; X < Grid.NumX; ++X)
+			{
+				Reach[X] = Reach[X - 1] + Length(X - 1);
+			}
+			for (int32 X = First - 1; X >= 0; --X)
+			{
+				Reach[X] = Reach[X + 1] + Length(X);
+			}
+			auto Current = [&](int32 X) { return Smooth[X] + Offset[X]; };
+			const int32 Centre = FMath::RoundToInt(Grid.ColumnAt((Gap.MinX() + Gap.MaxX()) * 0.5f, Params.SizeX));
+			// The ground at the pond (steps included) keeps room for the water above the sea.
+			float Flat = FMath::Max(Current(Centre), Params.WaterLevel + FTerrainHeightField::PondMinGround - (Profile[Centre] - Smooth[Centre]));
+			// Near a run-in: the nearest level from which the lane is back on its profile where the run-in ends.
+			const int32 Ends[] = { FMath::Clamp(FMath::FloorToInt(Grid.ColumnAt(EndsX.X, Params.SizeX)), 0, First),
+				FMath::Clamp(FMath::CeilToInt(Grid.ColumnAt(EndsX.Y, Params.SizeX)), Last, Grid.NumX - 1) };
+			for (const int32 End : Ends)
+			{
+				Flat = FMath::Clamp(Flat, Current(End) - MaxSlope * Reach[End], Current(End) + MaxSlope * Reach[End]);
+			}
+			for (int32 X = Ends[0]; X <= Ends[1]; ++X)
+			{
+				Offset[X] = FMath::Clamp(Current(X), Flat - MaxSlope * Reach[X], Flat + MaxSlope * Reach[X]) - Smooth[X];
+			}
+			Level.Emplace(Grid.ColumnX(First, Params.SizeX), Grid.ColumnX(Last, Params.SizeX));
+		}
+		return Offset;
+	}
+
 	void ApplyCorridor(const FTerrainHeightParams& Params, const FVector2D& NoiseOffset, const FTerrainGrid& Grid,
 		const FTerrainCorridor& Corridor, TArray<float>& Heights)
 	{
@@ -1344,6 +1659,8 @@ namespace
 			}
 		}
 		const bool bShore = Shore.IsValid();
+		const TArray<float> PondOffset = PondLaneOffset(Params, Grid, Corridor, Smooth, Profile,
+			bShore ? Shore.RunIn.Ends(Grid, Params.SizeX, Smooth) : FVector2D(-Params.SizeX * 0.5f, Params.SizeX * 0.5f));
 
 		// Columns in parallel (HeliAce island-coastline-rebuild T11): a column reads the profiles and writes only its own
 		// cells; the shore and run-in are read-only here.
@@ -1381,6 +1698,10 @@ namespace
 					RowProfile[Y] = FIslandRunIn::SmoothMin(RowProfile[Y], RowRunInZ, FIslandRunIn::Blend);
 				}
 				RowProfile[Y] += W > 0.f ? FarCliffStepAt(Corridor, PX, PY, W) : Profile[X] - Smooth[X];
+				if (!PondOffset.IsEmpty())
+				{
+					RowProfile[Y] += PondOffset[X];
+				}
 			}
 
 			if (bFollow)
@@ -1654,9 +1975,73 @@ float FTerrainHeightField::SampleBase(const FTerrainHeightParams& Params, const 
 	return FMath::Lerp(Params.WaterLevel - Params.SeaDepth, LandZ, Mask);
 }
 
-void FTerrainHeightField::Build(const FTerrainHeightParams& Params, const FTerrainGrid& Grid, TArray<float>& OutHeights)
+int32 FTerrainPondField::PondOfCell(const FTerrainGrid& Grid, int32 X, int32 Y) const
+{
+	if (Ponds.IsEmpty())
+	{
+		return INDEX_NONE;
+	}
+	const int32 V0 = Y * Grid.NumX + X;
+	for (const int32 V : { V0, V0 + 1, V0 + Grid.NumX, V0 + Grid.NumX + 1 })
+	{
+		if (PondIndex[V] >= 0 && ShoreDistance[V] < 0.f)
+		{
+			return PondIndex[V];
+		}
+	}
+	return INDEX_NONE;
+}
+
+bool FTerrainPondField::Touches(const FTerrainGrid& Grid, float SizeX, float SizeY, const FVector2D& P, float Radius, float ShoreMargin) const
+{
+	// Vertices, not a surface: a circle between them reaches at most half a cell diagonal (2.5 m cells) further.
+	constexpr float HalfCellDiagonal = 180.f;
+	const float Reach = Radius + HalfCellDiagonal;
+	for (int32 Index = 0; Index < Ponds.Num(); ++Index)
+	{
+		const FPond& Pond = Ponds[Index];
+		const int32 X0 = FMath::Max(Pond.Min.X, FMath::FloorToInt(Grid.ColumnAt(P.X - Reach, SizeX)));
+		const int32 X1 = FMath::Min(Pond.Max.X, FMath::CeilToInt(Grid.ColumnAt(P.X + Reach, SizeX)));
+		const int32 Y0 = FMath::Max(Pond.Min.Y, FMath::FloorToInt(Grid.RowAt(P.Y - Reach, SizeY)));
+		const int32 Y1 = FMath::Min(Pond.Max.Y, FMath::CeilToInt(Grid.RowAt(P.Y + Reach, SizeY)));
+		for (int32 Y = Y0; Y <= Y1; ++Y)
+		{
+			for (int32 X = X0; X <= X1; ++X)
+			{
+				const int32 V = Y * Grid.NumX + X;
+				if (PondIndex[V] == Index && ShoreDistance[V] < ShoreMargin
+					&& FVector2D::DistSquared(P, FVector2D(Grid.ColumnX(X, SizeX), Grid.RowY(Y, SizeY))) < FMath::Square(Reach))
+				{
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+FVector2D FTerrainHeightField::PondReachY(const FTerrainWaterGap& Pond)
+{
+	if (Pond.Islets.IsEmpty())
+	{
+		const float Half = FMath::Max(Pond.HalfWidthY, 100.f);
+		return FVector2D(-Half, Half);
+	}
+	FBox2D Box = Pond.Islets[0];
+	if (!Pond.IsletShapes.IsEmpty() && Pond.IsletShapes[0].Blob.bIsValid)
+	{
+		Box += Pond.IsletShapes[0].Blob;
+	}
+	return FVector2D(Box.Min.Y, Box.Max.Y);
+}
+
+void FTerrainHeightField::Build(const FTerrainHeightParams& Params, const FTerrainGrid& Grid, TArray<float>& OutHeights, FTerrainPondField* OutPonds)
 {
 	OutHeights.Reset();
+	if (OutPonds != nullptr)
+	{
+		OutPonds->Reset();
+	}
 	if (Params.Type == ETerrainType::WaterOnly || Grid.NumX < 2 || Grid.NumY < 2)
 	{
 		return;
@@ -1689,6 +2074,23 @@ void FTerrainHeightField::Build(const FTerrainHeightParams& Params, const FTerra
 	{
 		ApplySpires(Params, Grid, Corridor, OutHeights);
 		ApplyWaterGaps(Params, Grid, Corridor, OutHeights);
+	}
+	// off-lane-ponds: last, each at the level of the finished ground around it.
+	FTerrainPondField LocalPonds;
+	FTerrainPondField& Ponds = OutPonds != nullptr ? *OutPonds : LocalPonds;
+	for (const FTerrainCorridor& Corridor : Params.Corridors)
+	{
+		for (const FTerrainWaterGap& Gap : Corridor.WaterGaps)
+		{
+			if (Gap.Shape == ETerrainWaterShape::Pond)
+			{
+				ApplyPond(Params, Grid, Corridor, Gap, /*bScenery*/ false, OutHeights, Ponds);
+			}
+		}
+		for (const FTerrainWaterGap& Gap : Corridor.SceneryPonds)
+		{
+			ApplyPond(Params, Grid, Corridor, Gap, /*bScenery*/ true, OutHeights, Ponds);
+		}
 	}
 }
 

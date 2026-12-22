@@ -34,7 +34,10 @@ enum class ETerrainWaterShape : uint8
 {
 	/** A sea channel across the whole width with rock banks (terrain-profile-features). */
 	Channel,
-	/** A closed lake on the corridor: a rounded box of water around CenterY, with a beach ring all around. */
+	/**
+	 * A closed lake with its own water level at the height of the ground around it and a beach ring all around: Islets[0]
+	 * and IsletShapes[0] are its water outline (off-lane-ponds), or without them a rounded box around CenterY.
+	 */
 	Pond,
 	/** Sea over [StartX, EndX] except the Islets, each with its own beach ring; land comes back past EndX. */
 	Islets,
@@ -171,16 +174,16 @@ struct TERRAINGENERATOR_API FTerrainWaterGap
 	 * HeliAce lane-water-features: Channel = the fields above only. Pond: StartX/Width are the water's extent along X and
 	 * HalfWidthY its half width across Y. Islets: StartX/Width are the sea's extent (from the main island's waterline to
 	 * where land comes back) and Islets the land inside it. For both, BankRun is the shore ring on the land side and Depth
-	 * the floor below the water level.
+	 * the floor below the water level (a pond's own level, never down to the sea: FTerrainPondField).
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap")
 	ETerrainWaterShape Shape = ETerrainWaterShape::Channel;
 
-	/** Pond: half the water's width across Y, around the corridor's CenterY, cm. */
+	/** Pond without Islets: half the water's width across Y, around the corridor's CenterY, cm. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap", meta = (ClampMin = "100", Units = "cm"))
 	float HalfWidthY = 1500.f;
 
-	/** Islets: each islet's waterline box; X actor-local, Y relative to the corridor's CenterY, cm. */
+	/** Islets: each islet's waterline box; Pond: [0] is the water's box. X actor-local, Y relative to the corridor's CenterY, cm. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap")
 	TArray<FBox2D> Islets;
 
@@ -192,7 +195,7 @@ struct TERRAINGENERATOR_API FTerrainWaterGap
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap", meta = (ClampMin = "0", Units = "cm"))
 	float ShelfRun = 400.f;
 
-	/** Islets: each islet's shape, parallel to Islets; missing entries = the plain lane box (lane-water-features-findings). */
+	/** Pond/Islets: each entry's shape, parallel to Islets; missing entries = the plain box (lane-water-features-findings). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap")
 	TArray<FTerrainIsletShape> IsletShapes;
 
@@ -452,4 +455,11 @@ struct TERRAINGENERATOR_API FTerrainCorridor
 	/** The sea channels this corridor has now (terrain-profile-features): set at run time per island, never saved. */
 	UPROPERTY(Transient, VisibleInstanceOnly, BlueprintReadOnly, Category = "Corridor|Features")
 	TArray<FTerrainWaterGap> WaterGaps;
+
+	/**
+	 * Ponds beside the lane (HeliAce off-lane-ponds), Shape = Pond: scenery only. Kept apart from WaterGaps so no lane rule,
+	 * keep-out or excursion zone sees them. Set at run time per island, never saved.
+	 */
+	UPROPERTY(Transient, VisibleInstanceOnly, BlueprintReadOnly, Category = "Corridor|Features")
+	TArray<FTerrainWaterGap> SceneryPonds;
 };
