@@ -362,6 +362,8 @@ namespace
 
 		/** Per column: the envelope the lane rows go through (+inf where it never binds). */
 		TArray<float> Lane;
+		/** Up to here a binding column belongs to the back run-in, past it to the front one (BuildLane): the island's middle, or where a run-in that crossed it let go. */
+		TOptional<float> SplitX;
 
 		/** The plain run-in: beach height at both tips, rising inland at SlopeDeg. Far rows keep this one. */
 		float Envelope(float PX) const
@@ -372,7 +374,8 @@ namespace
 		/**
 		 * The lane's envelope from its profile before the run-in: from each tip it climbs at most Slope per cm, but never
 		 * more than Blend above the profile, so where the profile stays under SlopeDeg the smooth min leaves it exact. Past
-		 * ClearLength it stops at the first column that no longer binds (no seam), at the latest at the island's middle.
+		 * ClearLength it stops at the first column that no longer binds (no seam). A run-in still below the profile at the
+		 * island's middle goes on past it: cut off there, the ground jumped (HeliAce terrain-profile-features, 4.3 m on seed 7).
 		 */
 		void BuildLane(const FTerrainGrid& Grid, float SizeX, TConstArrayView<float> Profile)
 		{
@@ -384,14 +387,27 @@ namespace
 				TArray<float> RegularProfile;
 				ResampleColumns(Grid, Profile, Regular, SizeX, RegularProfile);
 				BuildLane(Regular, SizeX, RegularProfile);
-				const TArray<float> RegularLane = MoveTemp(Lane);
+				TArray<float> RegularLane = MoveTemp(Lane);
+				// Where the run-in lets go, the first free column takes the lowest value that leaves its profile alone: toward the
+				// plain envelope high above, the ground would close the last bit within the first inserted column.
+				auto Holds = [&RegularProfile](const TArray<float>& Values, int32 X) { return Values.IsValidIndex(X) && Values[X] < RegularProfile[X] + Blend; };
+				const TArray<float> Held = RegularLane;
+				for (int32 X = 0; X < Held.Num(); ++X)
+				{
+					if (!Holds(Held, X) && (Holds(Held, X - 1) || Holds(Held, X + 1)))
+					{
+						RegularLane[X] = RegularProfile[X] + Blend;
+					}
+				}
 				ResampleColumns(Regular, RegularLane, Grid, SizeX, Lane);
 				return;
 			}
 			Lane.Init(TNumericLimits<float>::Max(), Grid.NumX);
 			const float MidX = (BackTipX + FrontTipX) * 0.5f;
+			// Returns the last X the run-in from this tip holds.
 			auto Pass = [&](int32 First, int32 Last, int32 Dir, float TipX)
 			{
+				float HeldX = TipX;
 				float PrevX = TipX;
 				float PrevZ = BeachTopZ;
 				for (int32 X = First; X != Last + Dir; X += Dir)
@@ -404,26 +420,28 @@ namespace
 					}
 					const float Cap = PrevZ + Slope * FMath::Abs(PX - PrevX);
 					const float Free = Profile[X] + Blend;
-					if (Dist > ClearLength && Cap >= Free)
+					if ((Dist > ClearLength || (PX - MidX) * Dir > 0.f) && Cap >= Free)
 					{
 						break;
 					}
 					const float Z = FMath::Min(Cap, Free);
 					Lane[X] = FMath::Min(Lane[X], Z);
 					PrevX = PX;
+					HeldX = PX;
 					// The next cap climbs from the ground the rows get (the smooth min), not from the envelope: from the
 					// envelope, Blend above the profile, the first capped column rose Blend plus SlopeDeg in one cell
 					// (10.9 deg per 10 m cell, terrain-profile-features T15d).
 					PrevZ = SmoothMin(Profile[X], Z, Blend);
 				}
+				return HeldX;
 			};
-			int32 MidCol = 0;
-			while (MidCol + 1 < Grid.NumX && Grid.ColumnX(MidCol + 1, SizeX) <= MidX)
+			const float BackHeldX = Pass(0, Grid.NumX - 1, 1, BackTipX);
+			const float FrontHeldX = Pass(Grid.NumX - 1, 0, -1, FrontTipX);
+			SplitX = MidX;
+			if (BackHeldX < FrontHeldX)
 			{
-				++MidCol;
+				SplitX = BackHeldX > MidX ? BackHeldX : FMath::Min(MidX, FrontHeldX - 1.f);
 			}
-			Pass(0, MidCol, 1, BackTipX);
-			Pass(Grid.NumX - 1, FMath::Min(MidCol + 1, Grid.NumX - 1), -1, FrontTipX);
 			// Outside the tips and between the stretches the plain run-in still binds the lane.
 			for (int32 X = 0; X < Grid.NumX; ++X)
 			{
@@ -439,7 +457,7 @@ namespace
 		}
 
 		/**
-		 * The run-in ends on a lane profile taken before the envelope: the last X behind the middle and the first X past it
+		 * The run-in ends on a lane profile taken before the envelope: the last X behind SplitX and the first X past it
 		 * where the envelope binds (the profile within Blend of it, or above; the lane envelope once BuildLane ran). An end
 		 * that never binds is its tip X.
 		 */
@@ -462,7 +480,7 @@ namespace
 				}
 				return RegularRunIn.Ends(Regular, SizeX, RegularProfile);
 			}
-			const float MidX = (BackTipX + FrontTipX) * 0.5f;
+			const float MidX = SplitX.Get((BackTipX + FrontTipX) * 0.5f);
 			FVector2D Out(BackTipX, FrontTipX);
 			for (int32 X = 0; X < Grid.NumX; ++X)
 			{
