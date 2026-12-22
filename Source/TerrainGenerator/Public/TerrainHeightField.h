@@ -223,6 +223,12 @@ struct TERRAINGENERATOR_API FTerrainHeightField
 	static TArray<FVector2D> ExcursionZones(const FTerrainCorridor& Corridor);
 
 	/**
+	 * HeliAce lane-water-features-findings: X range (min, max) of everything a water gap carves: MinX..MaxX, plus an islet
+	 * chain's rounded caps, which cut into the land beside the lane past those two (FTerrainWaterGap::CapShare).
+	 */
+	static FVector2D WaterCarveX(const FTerrainCorridor& Corridor, const FTerrainWaterGap& Gap);
+
+	/**
 	 * HeliAce lane-water-features: the X ranges where no decoration may stand at all: every spire's base and every Channel
 	 * water gap with its banks. Ponds and islet chains aren't listed: their water is kept clear by the decorations'
 	 * height-above-water test, so their banks and islet tops can still hold trees.

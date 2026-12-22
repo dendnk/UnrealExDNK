@@ -107,6 +107,41 @@ struct TERRAINGENERATOR_API FTerrainSpire
 };
 
 /**
+ * HeliAce lane-water-features-findings: the shape of one islet around its lane box (FTerrainWaterGap::Islets). The box is
+ * joined with a blob: an ellipse over Blob whose centre line is skewed and whose two sides are bent by noise (along X only,
+ * so Blob.Min.Y/Max.Y are its exact reach). X actor-local, Y relative to the corridor's CenterY, cm.
+ */
+USTRUCT(BlueprintType)
+struct TERRAINGENERATOR_API FTerrainIsletShape
+{
+	GENERATED_BODY()
+
+	/** The blob's box; an invalid box = no blob, the islet is its lane box only. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Islet")
+	FBox2D Blob = FBox2D(ForceInit);
+
+	/** X shift of the blob's centre line over half its Y length; zero on the lane centre, cm. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Islet")
+	float Skew = 0.f;
+
+	/** How far the islet may reach past its lane box along X beside the lane (never on the lane itself), cm. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Islet", meta = (ClampMin = "0", Units = "cm"))
+	float Overhang = 0.f;
+
+	/** Ground above this height over the water is eased down to it, cm; 0 = the terrain as built. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Islet", meta = (ClampMin = "0", Units = "cm"))
+	float TopHeight = 0.f;
+
+	/** Share of the ground's relief above TopHeight that stays: 0 = flat top, 1 = the terrain as built. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Islet", meta = (ClampMin = "0", ClampMax = "1"))
+	float Relief = 0.f;
+
+	/** Seed of the outline's noise. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Islet")
+	int32 Seed = 0;
+};
+
+/**
  * A sea channel across the whole island (terrain-profile-features): over [StartX, StartX + Width] the ground is
  * Depth below the water level, with banks BankRun wide on both sides easing it back to the ground. Carved after the
  * coastline falloff; the coastline and run-ins don't see it. Leaves the lane band on purpose. Actor-local cm.
@@ -157,6 +192,21 @@ struct TERRAINGENERATOR_API FTerrainWaterGap
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap", meta = (ClampMin = "0", Units = "cm"))
 	float ShelfRun = 400.f;
 
+	/** Islets: each islet's shape, parallel to Islets; missing entries = the plain lane box (lane-water-features-findings). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap")
+	TArray<FTerrainIsletShape> IsletShapes;
+
+	/**
+	 * Islets: the land at both ends of the sea ends in a rounded cap, this share of the land width beside the lane long; the
+	 * lane strip still ends at StartX / EndX. The caps are cut past MinX/MaxX, beside the lane only. 0 = a straight coast.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap", meta = (ClampMin = "0", ClampMax = "1"))
+	float CapShare = 0.f;
+
+	/** Islets: seed of the caps' outline noise. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Water Gap")
+	int32 CapSeed = 0;
+
 	float EndX() const { return StartX + Width; }
 	/** Moves the gap (and its islets) along X. */
 	void ShiftX(float Delta)
@@ -166,8 +216,15 @@ struct TERRAINGENERATOR_API FTerrainWaterGap
 		{
 			Islet = Islet.ShiftBy(FVector2D(Delta, 0.f));
 		}
+		for (FTerrainIsletShape& IsletShape : IsletShapes)
+		{
+			if (IsletShape.Blob.bIsValid)
+			{
+				IsletShape.Blob = IsletShape.Blob.ShiftBy(FVector2D(Delta, 0.f));
+			}
+		}
 	}
-	/** The whole carve, banks included. */
+	/** The whole carve on the lane, banks included (beside the lane, caps reach further: FTerrainHeightField::WaterCarveX). */
 	float MinX() const { return StartX - BankRun; }
 	float MaxX() const { return EndX() + BankRun; }
 };

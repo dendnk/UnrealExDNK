@@ -161,15 +161,16 @@ namespace
 			{
 				if (Gap.Shape != ETerrainWaterShape::Channel)
 				{
+					const FVector2D Carve = FTerrainHeightField::WaterCarveX(Corridor, Gap);
 					if (LatticeStepX > 0.f)
 					{
-						AddOnLattice(Gap.MinX(), Gap.MaxX(), FeatureShoreLineStep);
+						AddOnLattice(Carve.X, Carve.Y, FeatureShoreLineStep);
 					}
 					else
 					{
-						AddEvery(Gap.MinX(), Gap.MaxX(), FeatureShoreLineStep);
+						AddEvery(Carve.X, Carve.Y, FeatureShoreLineStep);
 					}
-					OutSpans.Emplace(Gap.MinX(), Gap.MaxX());
+					OutSpans.Emplace(Carve.X, Carve.Y);
 					continue;
 				}
 				AddEvery(Gap.MinX(), Gap.StartX, FeatureBankColumnStep);
@@ -210,9 +211,21 @@ namespace
 				}
 				else if (Gap.Shape == ETerrainWaterShape::Islets)
 				{
-					for (const FBox2D& Islet : Gap.Islets)
+					// One reach over every islet and its blob, so all islets share the same rows.
+					FVector2D Reach(0.f, 0.f);
+					for (int32 Index = 0; Index < Gap.Islets.Num(); ++Index)
 					{
-						Reaches.Emplace(Islet.Min.Y - Gap.BankRun, Islet.Max.Y + Gap.BankRun);
+						FBox2D Islet = Gap.Islets[Index];
+						if (Gap.IsletShapes.IsValidIndex(Index) && Gap.IsletShapes[Index].Blob.bIsValid)
+						{
+							Islet += Gap.IsletShapes[Index].Blob;
+						}
+						Reach.X = FMath::Min(Reach.X, Islet.Min.Y - Gap.BankRun);
+						Reach.Y = FMath::Max(Reach.Y, Islet.Max.Y + Gap.BankRun);
+					}
+					if (Reach.Y > Reach.X)
+					{
+						Reaches.Add(Reach);
 					}
 				}
 				for (const FVector2D& Reach : Reaches)
@@ -610,6 +623,12 @@ uint32 ATerrainGenerator::MakeGridKey() const
 			{
 				Key = HashCombine(Key, HashCombine(GetTypeHash(Islet.Min), GetTypeHash(Islet.Max)));
 			}
+			for (const FTerrainIsletShape& Shape : Gap.IsletShapes)
+			{
+				Key = HashCombine(Key, HashCombine(GetTypeHash(Shape.Blob.Min), GetTypeHash(Shape.Blob.Max)));
+			}
+			// The caps' length, and with it the shore columns' range, follows the land width.
+			Key = HashCombine(Key, HashCombine(GetTypeHash(Gap.CapShare), HashCombine(GetTypeHash(Corridor.LandPlusY), GetTypeHash(Corridor.LandMinusY))));
 		}
 	}
 	return Key;

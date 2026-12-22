@@ -1079,24 +1079,193 @@ namespace
 		return FMath::Min(H, Z);
 	}
 
-	/** lane-water-features: signed distance from the waterline at (PX, PY), + toward land, for a Pond or Islets gap. */
-	float WaterShoreDistance(const FTerrainCorridor& Corridor, const FTerrainWaterGap& Gap, float PX, float PY)
+	/** lane-water-features-findings: outline noise of an islet's blob / of a cap, as a share of its X semi-axis. */
+	constexpr float IsletNoise = 0.25f;
+	constexpr float CapNoise = 0.06f;
+	/** Smooth join of an islet's lane box with its blob, cm. */
+	constexpr float IsletJoin = 500.f;
+	/** Distance past the lane strip over which an islet's X limit widens from the lane box to box + Overhang, cm. */
+	constexpr float IsletOverhangEase = 2000.f;
+	/** Ease of the ground into an islet's top height, cm. */
+	constexpr float IsletTopBlend = 200.f;
+
+	/** Two sines over T in [-1, 1], in [-1, 1]. */
+	struct FOutlineNoise
 	{
-		const FVector2D P(PX, PY - Corridor.CenterY);
-		if (Gap.Shape == ETerrainWaterShape::Pond)
+		float Phase1 = 0.f;
+		float Phase2 = 0.f;
+
+		FOutlineNoise() = default;
+		explicit FOutlineNoise(FRandomStream& Stream)
+			: Phase1(Stream.FRand() * UE_TWO_PI)
+			, Phase2(Stream.FRand() * UE_TWO_PI)
 		{
-			const FVector2D Half(FMath::Max(Gap.Width, 100.f) * 0.5f, FMath::Max(Gap.HalfWidthY, 100.f));
-			return RoundedBoxDistance(P, FVector2D(Gap.StartX + Half.X, 0.f), Half, WaterShapeRoundness * FMath::Min(Half.X, Half.Y));
 		}
-		// Islets: land is the main island before StartX, the land after EndX and every islet.
-		float S = FMath::Max(Gap.StartX - PX, PX - Gap.EndX());
-		for (const FBox2D& Islet : Gap.Islets)
-		{
-			const FVector2D Half = Islet.GetExtent();
-			S = FMath::Max(S, -RoundedBoxDistance(P, Islet.GetCenter(), Half, WaterShapeRoundness * FMath::Min(Half.X, Half.Y)));
-		}
-		return S;
+
+		float At(float T) const { return 0.6f * FMath::Sin(UE_PI * T + Phase1) + 0.4f * FMath::Sin(2.3f * UE_PI * T + Phase2); }
+	};
+
+	/** First-order signed distance to an ellipse with semi-axes A, B around the origin: negative inside, exact on the axes. */
+	float EllipseDistance(float X, float Y, float A, float B)
+	{
+		const float K0 = FMath::Sqrt(FMath::Square(X / A) + FMath::Square(Y / B));
+		const float K1 = FMath::Sqrt(FMath::Square(X / (A * A)) + FMath::Square(Y / (B * B)));
+		return K1 > UE_SMALL_NUMBER ? K0 * (K0 - 1.f) / K1 : -FMath::Min(A, B);
 	}
+
+	/** Past the lane strip, the width still kept as the lane has it, then the ease out of it, cm (FWaterShore::EndDistance). */
+	constexpr float CapLaneKeep = 500.f;
+	constexpr float CapLaneEase = 1500.f;
+
+	/** One side (-Y or +Y) of a rounded land end: the ellipse's X and Y semi-axes, from the lane centre. */
+	FVector2D WaterCapAxes(const FTerrainCorridor& Corridor, const FTerrainWaterGap& Gap, bool bPlus)
+	{
+		const float Land = bPlus ? Corridor.LandPlusY : Corridor.LandMinusY;
+		// Out to the natural waterline (FIslandShore: the descent, then the beach's slope down to the water), so the cap runs
+		// into the side coast without a notch.
+		const float Beach = FMath::Max(bPlus ? Corridor.BeachWidthPlusY : Corridor.BeachWidthMinusY, FIslandShore::MinBeachWidth);
+		const float Shore = FMath::Max(bPlus ? Corridor.ShorePlusY : Corridor.ShoreMinusY, Beach / FIslandShore::MaxBeachShare);
+		const float Reach = Land + Shore - 0.75f * Beach;
+		// The narrow side gets a cap as long as the land's mean half width gives, or its corner stays nearly square.
+		const float HalfLand = 0.5f * (Corridor.LandPlusY + Corridor.LandMinusY);
+		return FVector2D(FMath::Max(Gap.CapShare * FMath::Max(Land, HalfLand), 0.f), FMath::Max(Reach, 100.f));
+	}
+
+	/** lane-water-features: the waterline of a Pond or Islets gap as a distance field, built once per gap. */
+	struct FWaterShore
+	{
+		struct FIslet
+		{
+			FBox2D Box;
+			FTerrainIsletShape Shape;
+			FOutlineNoise Left;
+			FOutlineNoise Right;
+		};
+
+		const FTerrainCorridor& Corridor;
+		const FTerrainWaterGap& Gap;
+		FVector2D CapAxes[2];
+		FOutlineNoise CapNoises[4];
+		TArray<FIslet, TInlineAllocator<8>> Islets;
+
+		FWaterShore(const FTerrainCorridor& InCorridor, const FTerrainWaterGap& InGap)
+			: Corridor(InCorridor)
+			, Gap(InGap)
+		{
+			FRandomStream CapStream(Gap.CapSeed);
+			for (FOutlineNoise& Noise : CapNoises)
+			{
+				Noise = FOutlineNoise(CapStream);
+			}
+			CapAxes[0] = WaterCapAxes(Corridor, Gap, false);
+			CapAxes[1] = WaterCapAxes(Corridor, Gap, true);
+			for (int32 Index = 0; Index < Gap.Islets.Num(); ++Index)
+			{
+				FIslet& Islet = Islets.AddDefaulted_GetRef();
+				Islet.Box = Gap.Islets[Index];
+				if (Gap.IsletShapes.IsValidIndex(Index))
+				{
+					Islet.Shape = Gap.IsletShapes[Index];
+				}
+				FRandomStream Stream(Islet.Shape.Seed);
+				Islet.Left = FOutlineNoise(Stream);
+				Islet.Right = FOutlineNoise(Stream);
+			}
+		}
+
+		/** Land of one end of the sea: Out = how far past the end's lane tip toward the sea (negative on the land side). */
+		float EndDistance(float Out, float Y, bool bFarEnd) const
+		{
+			const int32 Side = Y >= 0.f ? 1 : 0;
+			const float A = CapAxes[Side].X;
+			if (A <= 1.f)
+			{
+				return -Out;
+			}
+			const float B = CapAxes[Side].Y;
+			const float Past = FMath::Abs(Y);
+			const float T = FMath::Min(Past / B, 1.f);
+			const FOutlineNoise& Noise = CapNoises[(bFarEnd ? 2 : 0) + Side];
+			const float Axis = A * (1.f + CapNoise * (Noise.At(T) - Noise.At(0.f)));
+			// Behind the ellipse's centre the land is whole.
+			auto LandAt = [A, Axis, B, Past](float AtOut)
+			{
+				const float FromCentre = AtOut + A;
+				return FMath::Max(-EllipseDistance(FMath::Max(FromCentre, 0.f), Past, Axis, B), -FromCentre);
+			};
+			const float S = LandAt(Out);
+			// On the lane strip the ground stays as built past the bank (MinX / MaxX), whatever the outline recedes there: the
+			// bank is squeezed into what is left of BankRun, so the lane keeps its level.
+			const float Lane = 1.f - FMath::SmoothStep(0.f, 1.f, (Past - Corridor.HalfWidth - CapLaneKeep) / CapLaneEase);
+			if (Lane <= 0.f || Out >= 0.f)
+			{
+				return S;
+			}
+			const float Bank = FMath::Max(Gap.BankRun, 100.f);
+			const float Missing = FMath::Max(Bank - LandAt(-Bank), 0.f);
+			return S + Lane * Missing * FMath::Square(FMath::Min(-Out / Bank, 1.f));
+		}
+
+		float IsletDistance(const FIslet& Islet, const FVector2D& P) const
+		{
+			const FVector2D Half = Islet.Box.GetExtent();
+			const FVector2D Centre = Islet.Box.GetCenter();
+			const float BoxS = -RoundedBoxDistance(P, Centre, Half, WaterShapeRoundness * FMath::Min(Half.X, Half.Y));
+			const FTerrainIsletShape& Shape = Islet.Shape;
+			if (!Shape.Blob.bIsValid)
+			{
+				return BoxS;
+			}
+			const FVector2D BlobCentre = Shape.Blob.GetCenter();
+			const FVector2D Semi = FVector2D::Max(Shape.Blob.GetExtent(), FVector2D(100.f, 100.f));
+			const float T = FMath::Clamp((P.Y - BlobCentre.Y) / Semi.Y, -1.f, 1.f);
+			const float LaneT = FMath::Clamp(-BlobCentre.Y / Semi.Y, -1.f, 1.f);
+			const float DX = P.X - (BlobCentre.X + Shape.Skew * (T - LaneT));
+			const float Axis = Semi.X * (1.f + IsletNoise * (DX >= 0.f ? Islet.Right : Islet.Left).At(T));
+			const float BlobS = -EllipseDistance(DX, P.Y - BlobCentre.Y, Axis, Semi.Y);
+			const float Joined = -FIslandRunIn::SmoothMin(-BoxS, -BlobS, IsletJoin);
+			// Never longer than the lane box on the lane, never further than Overhang past it beside the lane.
+			const float Ease = FMath::SmoothStep(0.f, 1.f, (float(FMath::Abs(P.Y)) - Corridor.HalfWidth) / IsletOverhangEase);
+			const float Limit = Half.X + Shape.Overhang * Ease - FMath::Abs(P.X - Centre.X);
+			return FMath::Min(Joined, Limit);
+		}
+
+		/** Signed distance from the waterline at (PX, PY), + toward land; OutIslet = the islet it belongs to, or INDEX_NONE. */
+		float Distance(float PX, float PY, int32& OutIslet) const
+		{
+			OutIslet = INDEX_NONE;
+			const FVector2D P(PX, PY - Corridor.CenterY);
+			if (Gap.Shape == ETerrainWaterShape::Pond)
+			{
+				const FVector2D Half(FMath::Max(Gap.Width, 100.f) * 0.5f, FMath::Max(Gap.HalfWidthY, 100.f));
+				return RoundedBoxDistance(P, FVector2D(Gap.StartX + Half.X, 0.f), Half, WaterShapeRoundness * FMath::Min(Half.X, Half.Y));
+			}
+			// Islets: land is the main island before StartX, the land after EndX and every islet.
+			float S = FMath::Max(EndDistance(PX - Gap.StartX, P.Y, false), EndDistance(Gap.EndX() - PX, P.Y, true));
+			for (int32 Index = 0; Index < Islets.Num(); ++Index)
+			{
+				const float IsletS = IsletDistance(Islets[Index], P);
+				if (IsletS > S)
+				{
+					S = IsletS;
+					OutIslet = Index;
+				}
+			}
+			return S;
+		}
+
+		/** The ground H as an islet has it: above its top height eased down to it, keeping Relief of what's above. */
+		float IsletGround(int32 Index, float WaterLevel, float H) const
+		{
+			const FTerrainIsletShape& Shape = Islets[Index].Shape;
+			if (Shape.TopHeight <= 0.f)
+			{
+				return H;
+			}
+			const float Capped = FIslandRunIn::SmoothMin(H, WaterLevel + Shape.TopHeight, IsletTopBlend);
+			return FMath::Lerp(Capped, H, FMath::Clamp(Shape.Relief, 0.f, 1.f));
+		}
+	};
 
 	void ApplyWaterGaps(const FTerrainHeightParams& Params, const FTerrainGrid& Grid, const FTerrainCorridor& Corridor, TArray<float>& Heights)
 	{
@@ -1105,15 +1274,20 @@ namespace
 		{
 			if (Gap.Shape != ETerrainWaterShape::Channel)
 			{
-				const int32 X0 = FMath::Max(FMath::FloorToInt(Grid.ColumnAt(Gap.MinX(), Params.SizeX)), 0);
-				const int32 X1 = FMath::Min(FMath::CeilToInt(Grid.ColumnAt(Gap.MaxX(), Params.SizeX)), Grid.NumX - 1);
+				const FWaterShore Shore(Corridor, Gap);
+				const FVector2D Carve = FTerrainHeightField::WaterCarveX(Corridor, Gap);
+				const int32 X0 = FMath::Max(FMath::FloorToInt(Grid.ColumnAt(Carve.X, Params.SizeX)), 0);
+				const int32 X1 = FMath::Min(FMath::CeilToInt(Grid.ColumnAt(Carve.Y, Params.SizeX)), Grid.NumX - 1);
 				for (int32 X = X0; X <= X1; ++X)
 				{
 					const float PX = Grid.ColumnX(X, Params.SizeX);
 					for (int32 Y = 0; Y < Grid.NumY; ++Y)
 					{
 						float& H = Heights[Y * Grid.NumX + X];
-						H = WaterShoreZ(Params, Corridor, Gap, WaterShoreDistance(Corridor, Gap, PX, Grid.RowY(Y, HalfY * 2.f)), H);
+						int32 Islet = INDEX_NONE;
+						const float S = Shore.Distance(PX, Grid.RowY(Y, HalfY * 2.f), Islet);
+						const float Ground = Islet != INDEX_NONE ? Shore.IsletGround(Islet, Params.WaterLevel, H) : H;
+						H = WaterShoreZ(Params, Corridor, Gap, S, Ground);
 					}
 				}
 				continue;
@@ -1661,6 +1835,17 @@ TArray<FVector2D> FTerrainHeightField::ExcursionZones(const FTerrainCorridor& Co
 		Zones.Emplace(Gap.MinX(), Gap.MaxX());
 	}
 	return Zones;
+}
+
+FVector2D FTerrainHeightField::WaterCarveX(const FTerrainCorridor& Corridor, const FTerrainWaterGap& Gap)
+{
+	float Cap = 0.f;
+	if (Gap.Shape == ETerrainWaterShape::Islets && Gap.CapShare > 0.f)
+	{
+		// The noise moves the outline toward the cap's centre at most; behind the centre only the bank is left.
+		Cap = FMath::Max(WaterCapAxes(Corridor, Gap, false).X, WaterCapAxes(Corridor, Gap, true).X);
+	}
+	return FVector2D(Gap.MinX() - Cap, Gap.MaxX() + Cap);
 }
 
 TArray<FVector2D> FTerrainHeightField::DecorationKeepOutZones(const FTerrainCorridor& Corridor)
