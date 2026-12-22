@@ -1266,9 +1266,13 @@ void ATerrainGenerator::GenerateDecorations()
 	FTerrainDecorationGround GroundQuery;
 	GroundQuery.HeightAboveWater = [this](const FVector2D& P) { return LocalHeightAboveWater(P); };
 	GroundQuery.Normal = [this](const FVector2D& P) { return LocalNormal(P); };
-	if (bWater && !Ponds.IsEmpty())
+	const bool bPonds = bWater && !Ponds.IsEmpty();
+	if (bPonds || DecorationBlocked)
 	{
-		GroundQuery.Blocked = [this](const FVector2D& P, float Radius) { return Ponds.Touches(GetGrid(), SizeX, SizeY, P, Radius, PondWetShore); };
+		GroundQuery.Blocked = [this, bPonds, Origin = FVector2D(GetActorLocation())](const FVector2D& P, float Radius)
+		{
+			return (bPonds && Ponds.Touches(GetGrid(), SizeX, SizeY, P, Radius, PondWetShore)) || (DecorationBlocked && DecorationBlocked(Origin + P, Radius));
+		};
 	}
 	GroundQuery.WaterZ = WaterLevel;
 	GroundQuery.bHasWater = bWater;

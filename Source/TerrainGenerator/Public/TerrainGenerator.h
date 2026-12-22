@@ -299,6 +299,12 @@ public:
 	/** Saved heights, row-major, relative to the actor. Empty for WaterOnly. */
 	const TArray<float>& GetHeights() const { return Heights; }
 
+	/**
+	 * Optional, set before GenerateDecorations(): true where a decoration's circle (world XY, radius) may not stand
+	 * (HeliAce forests and stone piles). Not saved.
+	 */
+	TFunction<bool(const FVector2D& WorldXY, float Radius)> DecorationBlocked;
+
 	/** Decoration components built by GenerateDecorations(), one per mesh. */
 	const TArray<TObjectPtr<UHierarchicalInstancedStaticMeshComponent>>& GetDecorationComponents() const { return DecorationComponents; }
 

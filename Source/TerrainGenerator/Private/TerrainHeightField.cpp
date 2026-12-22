@@ -980,8 +980,9 @@ namespace
 	constexpr float SpireMaxSideDeg = 85.f;
 
 	/**
-	 * terrain-profile-features: every spire's bump added on top of the ground as built. Flat top out to TopRadius, then a
-	 * smoothstep down to the ground at BaseRadius (along Y both radii are scaled by YSquash). The height is capped so the
+	 * terrain-profile-features: every spire raised from the ground as built. Level plateau out to TopRadius, Height above the
+	 * ground at the centre whatever the slope there, then a smoothstep down to the ground at BaseRadius (along Y both radii are
+	 * scaled by YSquash). The height is capped so the
 	 * steepest side stays at SpireMaxSideDeg; the footprint (MinX..MaxX) never changes.
 	 */
 	void ApplySpires(const FTerrainHeightParams& Params, const FTerrainGrid& Grid, const FTerrainCorridor& Corridor, TArray<float>& Heights)
@@ -997,6 +998,7 @@ namespace
 				continue;
 			}
 			const float Squash = FMath::Max(Spire.YSquash, 0.25f);
+			const float PlateauZ = Height + FTerrainHeightField::SampleGrid(Heights, Grid, Params.SizeX, Params.SizeY, Spire.X, Corridor.CenterY);
 			const int32 X0 = FMath::FloorToInt(Grid.ColumnAt(Spire.X - Base, Params.SizeX));
 			const int32 X1 = FMath::CeilToInt(Grid.ColumnAt(Spire.X + Base, Params.SizeX));
 			const int32 Y0 = FMath::FloorToInt(Grid.RowAt(Corridor.CenterY - Base * Squash, Params.SizeY));
@@ -1010,7 +1012,8 @@ namespace
 					if (D < Base)
 					{
 						const float T = FMath::Clamp((D - Top) / (Base - Top), 0.f, 1.f);
-						Heights[Y * Grid.NumX + X] += Height * (1.f - FMath::SmoothStep(0.f, 1.f, T));
+						float& H = Heights[Y * Grid.NumX + X];
+						H = FMath::Lerp(PlateauZ, H, FMath::SmoothStep(0.f, 1.f, T));
 					}
 				}
 			}
