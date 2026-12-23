@@ -927,6 +927,29 @@ void ATerrainGenerator::BuildGroundMesh(bool bUpdateDarkness, TArray<float>* Pre
 		}
 	}
 
+	// Around a spire: the vertex's offset from the spire's centre line (0,0 elsewhere), for the material to wrap the side rock
+	// around it with its one seam at the back (-Y, away from the camera). Interpolates without a seam of its own.
+	TArray<FVector2D> SpireUV;
+	if (Algo::AnyOf(Corridors, [](const FTerrainCorridor& Corridor) { return !Corridor.Spires.IsEmpty(); }))
+	{
+		constexpr float SpireUVMargin = 300.f; // past the foot, so no side triangle mixes in a (0,0) vertex
+		SpireUV.Init(FVector2D::ZeroVector, NumVerts);
+		for (const FTerrainCorridor& Corridor : Corridors)
+		{
+			for (const FTerrainSpire& Spire : Corridor.Spires)
+			{
+				for (int32 V = 0; V < NumVerts; ++V)
+				{
+					const FVector2D Offset(Grid.ColumnX(V % NumX, SizeX) - Spire.X, Grid.RowY(V / NumX, SizeY) - Corridor.CenterY);
+					if (Offset.SizeSquared() < FMath::Square(Spire.BaseRadius * FMath::Max(Spire.YSquash, 1.f) + SpireUVMargin))
+					{
+						SpireUV[V] = Offset;
+					}
+				}
+			}
+		}
+	}
+
 	const TArray<FCliffRockFade> RockFades = CliffRockFades(Corridors);
 	const bool bHasFeatureRock = Algo::AnyOf(Corridors, [](const FTerrainCorridor& Corridor)
 	{
@@ -1025,7 +1048,7 @@ void ATerrainGenerator::BuildGroundMesh(bool bUpdateDarkness, TArray<float>* Pre
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(TerrainGenerator_MeshSection);
 		FStageTimer Timer(GenerateTimings.MeshSectionMs);
-		Ground->CreateMeshSection_LinearColor(0, Vertices, Triangles, Normals, UV0, Colors, Tangents, /*bCreateCollision*/ true);
+		Ground->CreateMeshSection_LinearColor(0, Vertices, Triangles, Normals, UV0, SpireUV, {}, {}, Colors, Tangents, /*bCreateCollision*/ true);
 	}
 	// Keeps the contact patches of decorations that survive a ground rebuild (construction reruns).
 	if (bUpdateDarkness)
