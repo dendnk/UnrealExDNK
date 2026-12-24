@@ -162,6 +162,15 @@ public:
     UFUNCTION(BlueprintNativeEvent, Category = "Weapon|FX")
     void PlaySoundAtLocation(USoundBase* Sound, FVector Location, float VolumeMultiplier = 1.f, float PitchMultiplier = 1.f, float StartTime = 0.f);
 
+    // Every shot sound goes through here: FXData.FireSound at FXData.FireSoundVolumeMultiplier. Don't pass FireSound to
+    // PlaySoundAtLocation directly, that skips the multiplier.
+    void PlayFireSound(const FVector& Location);
+
+#if WITH_DEV_AUTOMATION_TESTS
+    // Tests only: told of every weapon sound with the volume it was asked for (before SoundVolumeScaleProvider).
+    static TFunction<void(const UWeaponComponentBase* Weapon, const USoundBase* Sound, float Volume)> SoundPlayedTestHook;
+#endif
+
     // Optional game-side hook: extra volume factor for a weapon sound played at Location by Owner (e.g. distance
     // falloff). Unbound by default (factor 1). Bound/cleared by the game instance; game thread only.
     static TFunction<float(const AActor* Owner, const FVector& Location)> SoundVolumeScaleProvider;

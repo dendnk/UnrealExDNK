@@ -154,7 +154,7 @@ void URocketLauncherComponent::FireProjectile()
 	ConsumeAmmo(WeaponDataRuntime->AmmoPerShot);
 
 	SpawnShotFX(FindLaunchFXTransform(Owner, MuzzleTransform));
-	PlaySoundAtLocation(WeaponDataRuntime->FXData.FireSound, MuzzleTransform.GetLocation());
+	PlayFireSound(MuzzleTransform.GetLocation());
 }
 
 void URocketLauncherComponent::SetupSpawnedProjectile(AProjectileBase* SpawnedProjectile)

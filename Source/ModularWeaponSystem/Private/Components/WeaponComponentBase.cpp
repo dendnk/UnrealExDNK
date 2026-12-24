@@ -346,7 +346,7 @@ void UWeaponComponentBase::FireProjectile()
 	ConsumeAmmo(WeaponDataRuntime->AmmoPerShot);
 
 	SpawnShotFX(MuzzleTransform);
-	PlaySoundAtLocation(WeaponDataRuntime->FXData.FireSound, MuzzleTransform.GetLocation(), WeaponDataRuntime->FXData.FireSoundVolumeMultiplier);
+	PlayFireSound(MuzzleTransform.GetLocation());
 	BroadcastWeaponShotFired(MuzzleTransform);
 }
 
@@ -370,7 +370,7 @@ void UWeaponComponentBase::FireHitscan()
 	Params.AddIgnoredActor(GetOwner());
 
 	SpawnShotFX(MuzzleTransform);
-	PlaySoundAtLocation(WeaponDataRuntime->FXData.FireSound, MuzzleTransform.GetLocation(), WeaponDataRuntime->FXData.FireSoundVolumeMultiplier);
+	PlayFireSound(MuzzleTransform.GetLocation());
 
 	ConsumeAmmo(WeaponDataRuntime->AmmoPerShot);
 
@@ -718,10 +718,30 @@ void UWeaponComponentBase::SpawnShotFX(const FTransform& MuzzleTransform)
 
 TFunction<float(const AActor* Owner, const FVector& Location)> UWeaponComponentBase::SoundVolumeScaleProvider;
 
+#if WITH_DEV_AUTOMATION_TESTS
+TFunction<void(const UWeaponComponentBase*, const USoundBase*, float)> UWeaponComponentBase::SoundPlayedTestHook;
+#endif
+
+void UWeaponComponentBase::PlayFireSound(const FVector& Location)
+{
+	if (IsValid(WeaponDataRuntime) && IsValid(WeaponDataRuntime->FXData.FireSound))
+	{
+		PlaySoundAtLocation(WeaponDataRuntime->FXData.FireSound, Location,
+		                    WeaponDataRuntime->FXData.FireSoundVolumeMultiplier);
+	}
+}
+
 void UWeaponComponentBase::PlaySoundAtLocation_Implementation(USoundBase* Sound, FVector Location,
                                                               float VolumeMultiplier, float PitchMultiplier,
                                                               float StartTime)
 {
+#if WITH_DEV_AUTOMATION_TESTS
+	if (SoundPlayedTestHook)
+	{
+		SoundPlayedTestHook(this, Sound, VolumeMultiplier);
+	}
+#endif
+
 	AActor* OwnerActor = GetOwner();
 	if (SoundVolumeScaleProvider)
 	{
