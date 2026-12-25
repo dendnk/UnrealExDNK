@@ -137,6 +137,16 @@ void UWeaponComponentBase::StopFire_Implementation()
 	OnFireStopped.Broadcast();
 }
 
+float UWeaponComponentBase::GetFireCooldownRemaining() const
+{
+	const UWorld* World = GetWorld();
+	if (LastFireWorldTime < 0.0 || World == nullptr || !IsValid(WeaponDataRuntime) || WeaponDataRuntime->FiringMode == EFiringMode::Burst)
+	{
+		return 0.0f;
+	}
+	return FMath::Max(0.0f, static_cast<float>(LastFireWorldTime + WeaponDataRuntime->CooldownTime - World->GetTimeSeconds()));
+}
+
 void UWeaponComponentBase::Fire()
 {
 	if (!CanOwnerFireWeapon())
@@ -157,6 +167,7 @@ void UWeaponComponentBase::Fire()
 		return;
 	}
 
+	LastFireWorldTime = GetWorld()->GetTimeSeconds();
 	switch (WeaponDataRuntime->FireType)
 	{
 	case EFireType::Projectile:
@@ -765,6 +776,10 @@ void UWeaponComponentBase::SetupSpawnedProjectile(AProjectileBase* SpawnedProjec
 
 	if (IsValid(SpawnedProjectile))
 	{
+		if (IsValid(WeaponDataRuntime))
+		{
+			SpawnedProjectile->ShieldSuppressionTime = WeaponDataRuntime->ShieldSuppressionTime;
+		}
 		if (IsValid(WeaponDataRuntime) && IsValid(SpawnedProjectile->MeshComponent))
 		{
 			SpawnedProjectile->Config.Damage = WeaponDataRuntime->DamageData.BaseDamage;

@@ -116,6 +116,11 @@ public:
     UFUNCTION(BlueprintPure, Category = "Weapon|Fire")
     float GetBurstPauseRemaining() const;
 
+    // Seconds until CooldownTime has passed since the last shot (FullAuto and SemiAuto; 0 for Burst, which has its pause).
+    // StartFire doesn't check it: an AI owner that stops and restarts its fire asks here, so a restart can't skip the
+    // cooldown.
+    float GetFireCooldownRemaining() const;
+
     UFUNCTION(BlueprintCallable, BlueprintNativeEvent, Category = "Weapon|Data")
     FTransform GetMuzzleTransform() const;
 
@@ -195,6 +200,8 @@ protected:
     FTimerHandle ReloadHandle;
     int32 CurrentBurstCount = 0;
     bool bBurstPauseActive = false;
+    // World time of the last shot; negative = none yet.
+    double LastFireWorldTime = -1.0;
 
     UFUNCTION()
     virtual void HandleBurstPauseFinished();

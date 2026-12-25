@@ -140,6 +140,9 @@ public:
     UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = BaseRocket)
     FProjectileConfig Config;
 
+    // ShieldSuppressionTime of the weapon that fired this (its owner can carry several weapons). Negative = no weapon set it.
+    float ShieldSuppressionTime = -1.0f;
+
     UPROPERTY(BlueprintAssignable)
     FOnProjectileSetupFinishedDelegate OnProjectileSetupFinished;
 
