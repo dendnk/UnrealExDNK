@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Components/TrajectoryPredictionComponent.h"
+#include "Diagnostics/WeaponCostScope.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/WeaponComponentBase.h"
 #include "Components/RocketLauncherComponent.h"
@@ -124,12 +125,22 @@ void UTrajectoryPredictionComponent::EnsureInitialized()
 
 void UTrajectoryPredictionComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
+    WEAPON_COST_SCOPE(*this);
     if (bInitializationAttempted == false)
     {
         EnsureInitialized();
     }
 
-    if (Weapon.IsValid())
+    if (Weapon.IsValid() && !Weapon->GetCanFire())
+    {
+        // A disabled weapon (the helicopter crash) has no aim line; it comes back with SetCanFire(true)
+        // (HeliAce code audit REQ-34).
+        if (DotInstances != nullptr && DotInstances->GetInstanceCount() > 0)
+        {
+            DotInstances->ClearInstances();
+        }
+    }
+    else if (Weapon.IsValid())
     {
         // Mirror URocketLauncherComponent::FireProjectile(): the real shot resolves the muzzle with
         // Shot usage (not Preview), flattens the direction onto the Y=0 lane, and spawns the rocket

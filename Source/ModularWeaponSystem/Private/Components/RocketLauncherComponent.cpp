@@ -1,6 +1,7 @@
 // Copyright 2025 [UnrealExDNK | Modular Weapon System : Denis Kruchok]. All rights reserved.
 
 #include "Components/RocketLauncherComponent.h"
+#include "Diagnostics/WeaponCostScope.h"
 #include "GameFramework/ProjectileMovementComponent.h"
 #include "Projectiles/ProjectileBase.h"
 #include "UnrealExDNKUtils.h"
@@ -78,6 +79,7 @@ void URocketLauncherComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 
 void URocketLauncherComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
+    WEAPON_COST_SCOPE(*this);
     Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
     UpdateHomingRocketData();

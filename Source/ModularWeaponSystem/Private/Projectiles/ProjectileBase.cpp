@@ -4,6 +4,7 @@
 #include "Projectiles/ProjectileBase.h"
 
 #include "Components/AudioComponent.h"
+#include "Diagnostics/WeaponCostScope.h"
 #include "GameFramework/ProjectileMovementComponent.h"
 #include "Impact/WeaponSystemHitSettings.h"
 #include "Kismet/GameplayStatics.h"
@@ -99,6 +100,15 @@ void AProjectileBase::LifeSpanExpired()
     Hit.ImpactPoint = GetActorLocation();
     SetPendingEndReason(EProjectileEndReason::LifeSpan);
     ExplodeProjectile(Hit, Config.bSuppressExplosionFxOnLifespanExpiry);
+}
+
+void AProjectileBase::TickActor(float DeltaTime, ELevelTick TickType, FActorTickFunction& ThisTickFunction)
+{
+#if CSV_PROFILER_STATS
+    CSV_SCOPED_TIMING_STAT(WeaponSystem, Projectiles);
+#endif
+    TRACE_CPUPROFILER_EVENT_SCOPE(WeaponSystem_Projectiles);
+    Super::TickActor(DeltaTime, TickType, ThisTickFunction);
 }
 
 void AProjectileBase::Tick(float DeltaTime)

@@ -2,6 +2,7 @@
 
 #include "Components/WeaponComponentBase.h"
 #include "Blueprint/UserWidget.h"
+#include "Diagnostics/WeaponCostScope.h"
 #include "GameFramework/ProjectileMovementComponent.h"
 #include "HAL/IConsoleManager.h"
 #include "Impact/WeaponSystemHitSettings.h"
@@ -149,6 +150,7 @@ float UWeaponComponentBase::GetFireCooldownRemaining() const
 
 void UWeaponComponentBase::Fire()
 {
+	WEAPON_COST_SCOPE(*this);
 	if (!CanOwnerFireWeapon())
 	{
 		return;
@@ -202,6 +204,18 @@ namespace
 
 void UWeaponComponentBase::HandleBurstFire()
 {
+	// A disabled weapon (the helicopter crash) ends its barrage: no burnt shots, no reload pause, and a revive starts
+	// a fresh one (code audit REQ-32).
+	if (!bCanFire)
+	{
+		if (UWorld* World = GetWorld())
+		{
+			World->GetTimerManager().ClearTimer(BurstHandle);
+		}
+		CurrentBurstCount = 0;
+		return;
+	}
+
 	// A blocked line holds the burst where it is: BurstHandle keeps ticking and the burst picks up on the next tick
 	// with a clear line, without burning burst shots (enemy-fire-line-of-sight REQ-4).
 	if (CanOwnerFireWeapon() && IsOwnerShotLineBlocked())
@@ -262,6 +276,15 @@ void UWeaponComponentBase::CancelBurstPause()
 		World->GetTimerManager().ClearTimer(BurstPauseHandle);
 	}
 	bBurstPauseActive = false;
+}
+
+void UWeaponComponentBase::CancelReload()
+{
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(ReloadHandle);
+	}
+	bIsReloading = false;
 }
 
 float UWeaponComponentBase::GetBurstPauseDuration() const

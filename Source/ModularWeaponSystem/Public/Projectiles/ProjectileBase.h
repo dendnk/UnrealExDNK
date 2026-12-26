@@ -109,6 +109,8 @@ protected:
 
 public:
     virtual void Tick(float DeltaTime) override;
+    // The whole tick, Blueprint and subclasses included, as one profiling scope.
+    virtual void TickActor(float DeltaTime, ELevelTick TickType, FActorTickFunction& ThisTickFunction) override;
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = BaseRocket)
     TObjectPtr<UProjectileMovementComponent> MovementComponent;
