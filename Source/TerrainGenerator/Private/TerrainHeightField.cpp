@@ -2113,6 +2113,17 @@ void FTerrainHeightField::Build(const FTerrainHeightParams& Params, const FTerra
 			ApplyPond(Params, Grid, Corridor, Gap, /*bScenery*/ true, OutHeights, Ponds);
 		}
 	}
+	// Planned ponds, none of them kept: the field is still sized, so the caller can tell it from one never built.
+	const bool bPlannedPonds = Params.Corridors.ContainsByPredicate([](const FTerrainCorridor& Corridor)
+	{
+		return !Corridor.SceneryPonds.IsEmpty()
+			|| Corridor.WaterGaps.ContainsByPredicate([](const FTerrainWaterGap& Gap) { return Gap.Shape == ETerrainWaterShape::Pond; });
+	});
+	if (bPlannedPonds && Ponds.PondIndex.Num() != OutHeights.Num())
+	{
+		Ponds.PondIndex.Init(-1, OutHeights.Num());
+		Ponds.ShoreDistance.Init(FTerrainPondField::FarFromPonds, OutHeights.Num());
+	}
 }
 
 void FTerrainHeightField::ComputeOcclusion(const TArray<float>& Heights, const FTerrainGrid& Grid, float SizeX, float SizeY, float Radius, float Depth,

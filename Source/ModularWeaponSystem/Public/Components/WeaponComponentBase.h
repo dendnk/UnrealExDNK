@@ -110,6 +110,10 @@ public:
     // firing alone. Used by AI owners that override their own fire rhythm (HeliAce commander volleys).
     void CancelBurstPause();
 
+    // Ends a running magazine reload without loading; a following SetCurrentAmmo fills the empty magazine. Same users
+    // as CancelBurstPause.
+    void CancelReload();
+
     UFUNCTION(BlueprintPure, Category = "Weapon|Fire")
     float GetBurstPauseDuration() const;
 

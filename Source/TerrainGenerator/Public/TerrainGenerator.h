@@ -226,6 +226,10 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrain|Generation")
 	bool bAsyncCollisionCooking = true;
 
+	/** Spire and islet rows never push the corridors' lane-edge rows out (set by a seed check that needs it). */
+	UPROPERTY()
+	bool bKeepLaneEdgeRows = false;
+
 
 	/** Rebuilds the ground mesh, collision, water and decorations from the current parameters. */
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "Terrain")

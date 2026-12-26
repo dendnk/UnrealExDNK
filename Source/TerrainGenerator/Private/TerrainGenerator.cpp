@@ -69,6 +69,14 @@ namespace
 	/** Fade columns beside every cliff zone, CliffRockFadeColumnStep apart, out to the longest jittered fade. */
 	void AddCliffRockFadeColumns(TConstArrayView<FCliffRockFade> Fades, TArray<float>& OutXs)
 	{
+		// None inside a neighbouring zone: only the cliff's own columns are shaped there, another one is left as a trench.
+		auto Add = [&Fades, &OutXs](float X)
+		{
+			if (!Fades.ContainsByPredicate([X](const FCliffRockFade& Other) { return X > Other.ZoneMin && X < Other.ZoneMax; }))
+			{
+				OutXs.Add(X);
+			}
+		};
 		for (const FCliffRockFade& Fade : Fades)
 		{
 			const float HighReach = CliffRockFadeHigh * (1.f + CliffRockFadeJitter);
@@ -77,11 +85,11 @@ namespace
 			const float MaxReach = Fade.bHighAtMin ? LowReach : HighReach;
 			for (float D = CliffRockFadeColumnStep; D < MinReach + CliffRockFadeColumnStep; D += CliffRockFadeColumnStep)
 			{
-				OutXs.Add(Fade.ZoneMin - D);
+				Add(Fade.ZoneMin - D);
 			}
 			for (float D = CliffRockFadeColumnStep; D < MaxReach + CliffRockFadeColumnStep; D += CliffRockFadeColumnStep)
 			{
-				OutXs.Add(Fade.ZoneMax + D);
+				Add(Fade.ZoneMax + D);
 			}
 		}
 	}
@@ -194,7 +202,7 @@ namespace
 	}
 
 	/** Rows every FeatureSpireLineStep across each spire's footprint, added to the grid's explicit rows. */
-	void AddSpireRows(TConstArrayView<FTerrainCorridor> Corridors, float SizeY, FTerrainGrid& Grid)
+	void AddSpireRows(TConstArrayView<FTerrainCorridor> Corridors, float SizeY, bool bKeepLaneEdgeRows, FTerrainGrid& Grid)
 	{
 		const float HalfY = SizeY * 0.5f;
 		TArray<float> Added;
@@ -280,6 +288,21 @@ namespace
 		if (Added.IsEmpty() || Grid.NumY < 2)
 		{
 			return;
+		}
+		if (bKeepLaneEdgeRows)
+		{
+			// The lane edges as rows of their own, the added rows that crowd them go: the bank starts at the edge.
+			for (const FTerrainCorridor& Corridor : Corridors)
+			{
+				for (const float Edge : { Corridor.CenterY - Corridor.HalfWidth + HalfY, Corridor.CenterY + Corridor.HalfWidth + HalfY })
+				{
+					if (Edge > 0.f && Edge < SizeY)
+					{
+						Added.RemoveAll([Edge](float A) { return FMath::Abs(A - Edge) < FeatureSpireLineStep * 0.4f; });
+						Added.Add(Edge);
+					}
+				}
+			}
 		}
 		TArray<float> All = Grid.Rows;
 		if (All.IsEmpty())
@@ -704,7 +727,7 @@ FTerrainGrid ATerrainGenerator::MakeGrid() const
 		Grid.ThinRows(Lane.CenterY - FineRowsMinusY, Lane.CenterY + FineRowsPlusY, FMath::RoundToInt(CoarseCellSizeY / Grid.StepY), SizeY,
 			KeepYs);
 	}
-	AddSpireRows(Corridors, SizeY, Grid);
+	AddSpireRows(Corridors, SizeY, bKeepLaneEdgeRows, Grid);
 	return Grid;
 }
 
@@ -717,6 +740,7 @@ uint32 ATerrainGenerator::MakeGridKey() const
 	}
 	Key = HashCombine(Key, HashCombine(GetTypeHash(NumX), GetTypeHash(NumY)));
 	Key = HashCombine(Key, HashCombine(GetTypeHash(static_cast<uint8>(TerrainType)), GetTypeHash(DecorationCorridorIndex)));
+	Key = HashCombine(Key, GetTypeHash(bKeepLaneEdgeRows));
 	for (const FTerrainCorridor& Corridor : Corridors)
 	{
 		Key = HashCombine(Key, HashCombine(GetTypeHash(Corridor.StartX), GetTypeHash(Corridor.EndX)));
