@@ -1,9 +1,56 @@
 // Copyright 2025 [UnrealExDNK | Modular Weapon System : Denis Kruchok]. All rights reserved.
 
 #include "Components/RocketLauncherComponent.h"
+#include "Diagnostics/WeaponCostScope.h"
 #include "GameFramework/ProjectileMovementComponent.h"
 #include "Projectiles/ProjectileBase.h"
 #include "UnrealExDNKUtils.h"
+#include "Components/SkinnedMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
+
+namespace
+{
+	// Launch FX sits at the back of the rocket pod, where the motor fires, not at the muzzle (the pod's front end).
+	// A mesh marks each pod's back with a "LaunchFX*" socket (e.g. LaunchFX_Rocket_L/_R); the one nearest the
+	// muzzle wins, so it follows the side the owner picked. Without such a socket the FX stays at the muzzle.
+	FTransform FindLaunchFXTransform(const AActor* Owner, const FTransform& MuzzleTransform)
+	{
+		static const FString Prefix = TEXT("LaunchFX");
+		FTransform Best = MuzzleTransform;
+		float BestDistSq = TNumericLimits<float>::Max();
+		if (!IsValid(Owner))
+		{
+			return Best;
+		}
+		TInlineComponentArray<UMeshComponent*> Meshes(Owner);
+		for (const UMeshComponent* Mesh : Meshes)
+		{
+			if (!IsValid(Mesh) || !Mesh->IsVisible())
+			{
+				continue;
+			}
+			for (const FName& Socket : Mesh->GetAllSocketNames())
+			{
+				if (!Socket.ToString().StartsWith(Prefix))
+				{
+					continue;
+				}
+				const FTransform SocketTransform = Mesh->GetSocketTransform(Socket);
+				const float DistSq = FVector::DistSquared(SocketTransform.GetLocation(), MuzzleTransform.GetLocation());
+				if (DistSq < BestDistSq)
+				{
+					BestDistSq = DistSq;
+					// Turned 180 degrees about the muzzle's up axis: the motor's blast goes out the back of the pod.
+					// Facing forward it only looked right in flight (the helicopter outran it) and shot forward at a hover.
+					const FQuat BackBlast = MuzzleTransform.GetRotation() * FQuat(FVector::UpVector, PI);
+					Best = FTransform(BackBlast, SocketTransform.GetLocation(), MuzzleTransform.GetScale3D());
+				}
+			}
+		}
+		return Best;
+	}
+}
+
 
 URocketLauncherComponent::URocketLauncherComponent()
 {
@@ -32,6 +79,7 @@ void URocketLauncherComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 
 void URocketLauncherComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
+    WEAPON_COST_SCOPE(*this);
     Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
     UpdateHomingRocketData();
@@ -105,13 +153,10 @@ void URocketLauncherComponent::FireProjectile()
 		Projectiles.Add(Projectile);
 	}
 
-	if (WeaponDataRuntime->bInfiniteAmmo == false)
-	{
-        SetCurrentMagazineAmmo(GetCurrentMagazineAmmo() - WeaponDataRuntime->AmmoPerShot);
-	}
+	ConsumeAmmo(WeaponDataRuntime->AmmoPerShot);
 
-	SpawnFXAtLocation(WeaponDataRuntime->FXData.MuzzleFlashFX, MuzzleTransform.GetLocation());
-	PlaySoundAtLocation(WeaponDataRuntime->FXData.FireSound, MuzzleTransform.GetLocation());
+	SpawnShotFX(FindLaunchFXTransform(Owner, MuzzleTransform));
+	PlayFireSound(MuzzleTransform.GetLocation());
 }
 
 void URocketLauncherComponent::SetupSpawnedProjectile(AProjectileBase* SpawnedProjectile)
@@ -158,17 +203,16 @@ void URocketLauncherComponent::UpdateHomingRocketData()
     HomingTargetsLocation.Empty();
     for (auto It = HomingTargets.CreateIterator(); It; ++It)
     {
-        if (It.Key().IsValid() == false)
+        // Drop the entry when the rocket is gone, or when its target died: GC nulls the value of a
+        // destroyed target (UPROPERTY map) while the rocket key is still valid (audit 2026-11-28 G5-1).
+        AActor* Target = It.Value();
+        if (It.Key().IsValid() == false || !IsValid(Target))
         {
             It.RemoveCurrent();
             continue;
         }
 
-        if (AProjectileBase* Projectile = It.Key().Get())
-        {
-            AActor* Target = It.Value();
-            HomingTargetsLocation.AddUnique(Target->GetActorLocation());
-        }
+        HomingTargetsLocation.AddUnique(Target->GetActorLocation());
     }
 }
 

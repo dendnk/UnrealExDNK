@@ -62,9 +62,6 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Weapon|Common")
 	FDamageData DamageData;
 
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Weapon|Common", meta = (ClampMin = "0.0"))
-	float DamageMultiplierFromEnemyDamage = 1.0f;
-
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Weapon|Common")
 	FReloadData ReloadData;
 
@@ -101,6 +98,19 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Weapon|Beam")
 	float BeamDuration;
+
+	// Each hit on a target with a force shield keeps that shield from recharging for at least this long, full or empty
+	// shield. 0 = no suppression. Read by the game's damage path (HeliAce ApplyShieldSuppression); synced from
+	// economy.js enemyWeapons.suppressionSec.
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Suppression", meta = (ClampMin = "0.0", Units = "s"))
+	float ShieldSuppressionTime = 0.0f;
+
+	// Enemy weapons only: 0 = this weapon deals the enemy's registry Damage. Above 0 = damage per shot = the level's
+	// enemy damage x challenge x this value, independent of the enemy's row DamageMultiplier (a tank's secondary gun
+	// hits like the enemy it was copied from). Read by HeliAce AEnemyBase::SetWeaponDamage; player weapons ignore it.
+	// Synced with economy.js (tank-agl-and-mg-variants-findings REQ-1).
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Weapon|Enemy", meta = (ClampMin = "0.0"))
+	float EnemyDamageMultiplier = 0.0f;
 
 	UPROPERTY(BlueprintAssignable, BlueprintCallable)
 	FOnWeaponDataPropertyChangedEvent OnWeaponDataPropertyChanged;

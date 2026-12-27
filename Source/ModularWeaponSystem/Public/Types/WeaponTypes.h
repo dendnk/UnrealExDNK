@@ -60,7 +60,7 @@ enum class EProjectileType : uint8
 	FlackProjectile			UMETA(DisplayName = "Flack Projectile"),
 	// Flies flat (no gravity), single-target, explodes on direct hit; silently despawns with no FX/SFX if it reaches its lifespan without hitting anything
 	Bullet					UMETA(DisplayName = "Bullet"),
-	// Normal rocket flight, no AoE blast on impact - instead scatters 6 lingering ground flame
+	// Normal rocket flight and AoE blast on impact, plus 6 lingering ground flame
 	// hazards around the impact point (falling from mid-air first if destroyed in flight)
 	FlameRocket				UMETA(DisplayName = "Flame Rocket"),
 	// Normal rocket flight with a larger AoE blast radius and distinct explosion VFX
@@ -102,6 +102,22 @@ struct FFXData
 	/** Niagara impact FX */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly)
 	TObjectPtr<UNiagaraSystem> ImpactFX = nullptr;
+
+	/** Uniform scale for MuzzleFlashFX (pack VFX are authored at different sizes). */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, meta = (ClampMin = "0.01"))
+	float MuzzleFlashFXScale = 1.f;
+
+	/** Uniform scale for ImpactFX. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, meta = (ClampMin = "0.01"))
+	float ImpactFXScale = 1.f;
+
+	/** Optional shell-casing ejection spawned at the muzzle on every shot. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly)
+	TObjectPtr<UNiagaraSystem> ShellEjectFX = nullptr;
+
+	/** Uniform scale for ShellEjectFX. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, meta = (ClampMin = "0.01"))
+	float ShellEjectFXScale = 1.f;
 
 	/** Optional fire sound */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly)

@@ -9,7 +9,6 @@
 class AProjectileBase;
 class UNiagaraSystem;
 class USoundBase;
-class UWeaponViewModel;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnProjectileClassChangedDelegate, TSubclassOf<AProjectileBase>, NewProjectileClass);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnWeaponFireStateChangedDelegate);
@@ -28,7 +27,6 @@ class MODULARWEAPONSYSTEM_API UWeaponComponentBase : public UUserWidgetSpawnerCo
 
 protected:
     virtual void BeginPlay() override;
-    virtual void EndPlay(const EEndPlayReason::Type EndPlayReason);
 
     virtual void InitWeaponData();
     virtual void Fire();
@@ -42,6 +40,8 @@ protected:
     virtual void AdjustProjectileSpawnTransform(FVector& InOutSpawnLocation, FVector& InOutShotDirection) const {}
     virtual bool HandleProjectileCollisionHit(const FHitResult& Hit);
     bool CanOwnerFireWeapon() const;
+    // The owner's IWeaponUserInterface::IsShotLineBlocked (false without the interface).
+    bool IsOwnerShotLineBlocked() const;
     virtual FTransform GetShotMuzzleTransform() const;
     void BroadcastWeaponShotFired(const FTransform& MuzzleTransform);
     void BroadcastWeaponHitscanHit(const FHitResult& Hit);
@@ -57,6 +57,11 @@ public:
     void Reload();
 
     void OnReloadFinished();
+
+    // Audit 2026-11-28 G10-3: CurrentAmmo is the one ammo counter. Every gate (StartFire/Fire, launchers, bullet time)
+    // reads it and every shot takes from it here, whatever the fire type; it never goes below 0. The magazine only
+    // counts the shots left before the next reload pause (never more than CurrentAmmo). No-op for infinite ammo.
+    void ConsumeAmmo(int32 Amount);
 
 public:
     UFUNCTION(BlueprintCallable, BlueprintNativeEvent, Category = "Weapon|Fire")
@@ -76,6 +81,10 @@ public:
 
     UFUNCTION(BlueprintPure, Category = "Weapon|Data")
     UWeaponDataAsset* GetWeaponDataAsset() const { return WeaponDataAsset; };
+
+    // Where the next shot leaves from, for owners that check the shot line. Asks the owner with Usage Preview, so it
+    // doesn't advance a muzzle-socket cycle or re-roll aim error the way a Shot query does.
+    FVector GetShotMuzzleLocation() const;
 
     UFUNCTION(BlueprintPure, Category = "Weapon|Data")
     UWeaponDataAsset* GetWeaponDataRuntime() const { return WeaponDataRuntime; };
@@ -97,11 +106,24 @@ public:
     UFUNCTION(BlueprintPure, Category = "Weapon|Fire")
     bool IsBurstPauseActive() const { return bBurstPauseActive; }
 
+    // Ends a running post-burst pause now, so the next StartFire() starts a fresh burst. Leaves a burst that is still
+    // firing alone. Used by AI owners that override their own fire rhythm (HeliAce commander volleys).
+    void CancelBurstPause();
+
+    // Ends a running magazine reload without loading; a following SetCurrentAmmo fills the empty magazine. Same users
+    // as CancelBurstPause.
+    void CancelReload();
+
     UFUNCTION(BlueprintPure, Category = "Weapon|Fire")
     float GetBurstPauseDuration() const;
 
     UFUNCTION(BlueprintPure, Category = "Weapon|Fire")
     float GetBurstPauseRemaining() const;
+
+    // Seconds until CooldownTime has passed since the last shot (FullAuto and SemiAuto; 0 for Burst, which has its pause).
+    // StartFire doesn't check it: an AI owner that stops and restarts its fire asks here, so a restart can't skip the
+    // cooldown.
+    float GetFireCooldownRemaining() const;
 
     UFUNCTION(BlueprintCallable, BlueprintNativeEvent, Category = "Weapon|Data")
     FTransform GetMuzzleTransform() const;
@@ -137,17 +159,30 @@ public:
     UPROPERTY(BlueprintAssignable, Category = "Weapon|Hitscan")
     FOnWeaponHitscanMissDelegate OnHitscanMiss;
 
-    UFUNCTION(BlueprintPure, Category = "Weapon|UI")
-    UWeaponViewModel* GetViewModel() const { return WeaponViewModel; }
-
     UFUNCTION(BlueprintCallable, BlueprintNativeEvent, Category = "Weapon|Targets")
     AActor* GetNearestTarget();
 
     UFUNCTION(BlueprintNativeEvent, Category = "Weapon|FX")
     UNiagaraComponent* SpawnFXAtLocation(UNiagaraSystem* SystemTemplate, FVector Location, FRotator Rotation = FRotator::ZeroRotator, FVector Scale = FVector(1.f), bool bAutoDestroy = true, bool bShouldAutoActivate = true);
 
+    /** Per-shot FX at the muzzle: FXData.MuzzleFlashFX and FXData.ShellEjectFX, oriented along the barrel. */
+    void SpawnShotFX(const FTransform& MuzzleTransform);
+
     UFUNCTION(BlueprintNativeEvent, Category = "Weapon|FX")
     void PlaySoundAtLocation(USoundBase* Sound, FVector Location, float VolumeMultiplier = 1.f, float PitchMultiplier = 1.f, float StartTime = 0.f);
+
+    // Every shot sound goes through here: FXData.FireSound at FXData.FireSoundVolumeMultiplier. Don't pass FireSound to
+    // PlaySoundAtLocation directly, that skips the multiplier.
+    void PlayFireSound(const FVector& Location);
+
+#if WITH_DEV_AUTOMATION_TESTS
+    // Tests only: told of every weapon sound with the volume it was asked for (before SoundVolumeScaleProvider).
+    static TFunction<void(const UWeaponComponentBase* Weapon, const USoundBase* Sound, float Volume)> SoundPlayedTestHook;
+#endif
+
+    // Optional game-side hook: extra volume factor for a weapon sound played at Location by Owner (e.g. distance
+    // falloff). Unbound by default (factor 1). Bound/cleared by the game instance; game thread only.
+    static TFunction<float(const AActor* Owner, const FVector& Location)> SoundVolumeScaleProvider;
 
 protected:
     UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Weapon|Data", meta = (AllowPrivateAccess))
@@ -163,14 +198,14 @@ protected:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon|Fire")
     bool bIsReloading = false;
 
-    UPROPERTY(Transient)
-    TObjectPtr<UWeaponViewModel> WeaponViewModel;
-
     FTimerHandle FireLoopHandle;
     FTimerHandle BurstHandle;
     FTimerHandle BurstPauseHandle;
+    FTimerHandle ReloadHandle;
     int32 CurrentBurstCount = 0;
     bool bBurstPauseActive = false;
+    // World time of the last shot; negative = none yet.
+    double LastFireWorldTime = -1.0;
 
     UFUNCTION()
     virtual void HandleBurstPauseFinished();

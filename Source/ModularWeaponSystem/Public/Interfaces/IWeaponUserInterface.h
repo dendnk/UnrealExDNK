@@ -39,6 +39,12 @@ public:
     bool CanFireWeapon(UWeaponComponentBase* WeaponComponent) const;
     virtual bool CanFireWeapon_Implementation(UWeaponComponentBase* WeaponComponent) const { return true; }
 
+    /**
+     * C++ only: true while something blocks the line from the weapon's muzzle to where the owner aims. The weapon
+     * then holds the shot without spending ammo, burst shots or cooldown and retries on its next shot attempt.
+     */
+    virtual bool IsShotLineBlocked(const UWeaponComponentBase* WeaponComponent) const { return false; }
+
     /** Returns the parent component this is attached to, or nullptr if none. */
     UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Weapon")
     USceneComponent* GetParentAttachment() const;

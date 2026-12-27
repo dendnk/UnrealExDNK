@@ -2,17 +2,47 @@
 
 #include "Components/WeaponComponentBase.h"
 #include "Blueprint/UserWidget.h"
-#include "Blueprint/WidgetTree.h"
+#include "Diagnostics/WeaponCostScope.h"
 #include "GameFramework/ProjectileMovementComponent.h"
 #include "HAL/IConsoleManager.h"
+#include "Impact/WeaponSystemHitSettings.h"
 #include "Interfaces/IWeaponUserInterface.h"
 #include "Kismet/GameplayStatics.h"
 #include "NiagaraFunctionLibrary.h"
 #include "Projectiles/ProjectileBase.h"
 #include "Projectiles/ProjectileCollisionRuleUtils.h"
-#include "UI/WeaponComponentBaseWidget.h"
-#include "UI/WeaponViewModel.h"
 #include "UnrealExDNKUtils.h"
+#include "Water/WaterHitLibrary.h"
+#include "Water/WaterImpactThrottle.h"
+#include "Water/WeaponSystemWaterSettings.h"
+
+namespace
+{
+	// Hitscan hit on the water: the bullet water puff instead of ImpactFX, at most one per weapon per
+	// BulletWaterImpactMinInterval (HeliAce specs/implementing-water-surface-and-splash REQ-10).
+	void SpawnHitscanWaterPuff(UActorComponent* Weapon, const FHitResult& Hit)
+	{
+		UWorld* World = Weapon != nullptr ? Weapon->GetWorld() : nullptr;
+		if (World == nullptr)
+		{
+			return;
+		}
+
+		const UWeaponSystemWaterSettings* Settings = UWeaponSystemWaterSettings::Get();
+		UWaterImpactThrottle* Throttle = World->GetSubsystem<UWaterImpactThrottle>();
+		if (Throttle != nullptr && !Throttle->TryConsume(Weapon, Settings->BulletWaterImpactMinInterval))
+		{
+			return;
+		}
+
+		const FVector SurfacePoint = UWaterHitLibrary::ProjectOntoWaterSurface(Hit.GetComponent(), Hit.ImpactPoint);
+		UWaterHitLibrary::SpawnWaterEffect(Weapon, Settings->BulletWaterEffect.LoadSynchronous(), SurfacePoint);
+		if (USoundBase* Sound = Settings->BulletWaterSound.LoadSynchronous())
+		{
+			UGameplayStatics::PlaySoundAtLocation(Weapon, Sound, SurfacePoint);
+		}
+	}
+}
 
 
 void UWeaponComponentBase::BeginPlay()
@@ -20,41 +50,6 @@ void UWeaponComponentBase::BeginPlay()
 	Super::BeginPlay();
 
 	InitWeaponData();
-
-	WeaponViewModel = NewObject<UWeaponViewModel>(this);
-	WeaponViewModel->InitializeFromWeapon(this);
-
-	if (bShouldHaveUIWidget == false)
-	{
-		return;
-	}
-
-	if (UWeaponComponentBaseWidget* WeaponWidget = Cast<UWeaponComponentBaseWidget>(WidgetInstance))
-	{
-		WeaponWidget->SetViewModel(WeaponViewModel);
-		return;
-	}
-	else if (IsValid(WidgetInstance))
-	{
-		TArray<UWidget*> AllWidgets;
-		WidgetInstance->WidgetTree->GetAllWidgets(AllWidgets);
-		for (UWidget* Widget : AllWidgets)
-		{
-			if (UWeaponComponentBaseWidget* WeaponChildWidget = Cast<UWeaponComponentBaseWidget>(Widget))
-			{
-				WeaponChildWidget->SetViewModel(WeaponViewModel);
-				return; //	assuming we have only one UWeaponComponentBaseWidget as a child
-			}
-		}
-	}
-}
-
-void UWeaponComponentBase::EndPlay(const EEndPlayReason::Type EndPlayReason)
-{
-	WeaponViewModel->Deinit();
-	WeaponViewModel = nullptr;
-
-	Super::EndPlay(EndPlayReason);
 }
 
 void UWeaponComponentBase::InitWeaponData()
@@ -92,6 +87,12 @@ void UWeaponComponentBase::StartFire_Implementation()
 	}
 
 	if (!CanOwnerFireWeapon())
+	{
+		return;
+	}
+
+	// A blocked shot line starts nothing: no OnFireStarted, no burst, no cooldown (enemy-fire-line-of-sight REQ-4).
+	if (IsOwnerShotLineBlocked())
 	{
 		return;
 	}
@@ -137,8 +138,19 @@ void UWeaponComponentBase::StopFire_Implementation()
 	OnFireStopped.Broadcast();
 }
 
+float UWeaponComponentBase::GetFireCooldownRemaining() const
+{
+	const UWorld* World = GetWorld();
+	if (LastFireWorldTime < 0.0 || World == nullptr || !IsValid(WeaponDataRuntime) || WeaponDataRuntime->FiringMode == EFiringMode::Burst)
+	{
+		return 0.0f;
+	}
+	return FMath::Max(0.0f, static_cast<float>(LastFireWorldTime + WeaponDataRuntime->CooldownTime - World->GetTimeSeconds()));
+}
+
 void UWeaponComponentBase::Fire()
 {
+	WEAPON_COST_SCOPE(*this);
 	if (!CanOwnerFireWeapon())
 	{
 		return;
@@ -151,6 +163,13 @@ void UWeaponComponentBase::Fire()
 		return;
 	}
 
+	// Blocked line: skip the shot, spend nothing; a FullAuto loop retries on its next tick (REQ-4).
+	if (IsOwnerShotLineBlocked())
+	{
+		return;
+	}
+
+	LastFireWorldTime = GetWorld()->GetTimeSeconds();
 	switch (WeaponDataRuntime->FireType)
 	{
 	case EFireType::Projectile:
@@ -185,6 +204,25 @@ namespace
 
 void UWeaponComponentBase::HandleBurstFire()
 {
+	// A disabled weapon (the helicopter crash) ends its barrage: no burnt shots, no reload pause, and a revive starts
+	// a fresh one (code audit REQ-32).
+	if (!bCanFire)
+	{
+		if (UWorld* World = GetWorld())
+		{
+			World->GetTimerManager().ClearTimer(BurstHandle);
+		}
+		CurrentBurstCount = 0;
+		return;
+	}
+
+	// A blocked line holds the burst where it is: BurstHandle keeps ticking and the burst picks up on the next tick
+	// with a clear line, without burning burst shots (enemy-fire-line-of-sight REQ-4).
+	if (CanOwnerFireWeapon() && IsOwnerShotLineBlocked())
+	{
+		return;
+	}
+
 	++CurrentBurstCount;
 	Fire();
 
@@ -229,6 +267,24 @@ void UWeaponComponentBase::HandleBurstFire()
 void UWeaponComponentBase::HandleBurstPauseFinished()
 {
 	bBurstPauseActive = false;
+}
+
+void UWeaponComponentBase::CancelBurstPause()
+{
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(BurstPauseHandle);
+	}
+	bBurstPauseActive = false;
+}
+
+void UWeaponComponentBase::CancelReload()
+{
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(ReloadHandle);
+	}
+	bIsReloading = false;
 }
 
 float UWeaponComponentBase::GetBurstPauseDuration() const
@@ -311,18 +367,20 @@ void UWeaponComponentBase::FireProjectile()
 			SpawnParams
 		);
 
+		if (!IsValid(Projectile))
+		{
+			continue;
+		}
+
 		SetupSpawnedProjectile(Projectile);
 
 		Projectiles.Add(Projectile);
 	}
 
-	if (WeaponDataRuntime->bInfiniteAmmo == false)
-	{
-		SetCurrentMagazineAmmo(GetCurrentMagazineAmmo() - WeaponDataRuntime->AmmoPerShot);
-	}
+	ConsumeAmmo(WeaponDataRuntime->AmmoPerShot);
 
-	SpawnFXAtLocation(WeaponDataRuntime->FXData.MuzzleFlashFX, MuzzleTransform.GetLocation());
-	PlaySoundAtLocation(WeaponDataRuntime->FXData.FireSound, MuzzleTransform.GetLocation(), WeaponDataRuntime->FXData.FireSoundVolumeMultiplier);
+	SpawnShotFX(MuzzleTransform);
+	PlayFireSound(MuzzleTransform.GetLocation());
 	BroadcastWeaponShotFired(MuzzleTransform);
 }
 
@@ -345,13 +403,10 @@ void UWeaponComponentBase::FireHitscan()
 	FCollisionQueryParams Params;
 	Params.AddIgnoredActor(GetOwner());
 
-	SpawnFXAtLocation(WeaponDataRuntime->FXData.MuzzleFlashFX, MuzzleTransform.GetLocation());
-	PlaySoundAtLocation(WeaponDataRuntime->FXData.FireSound, MuzzleTransform.GetLocation(), WeaponDataRuntime->FXData.FireSoundVolumeMultiplier);
+	SpawnShotFX(MuzzleTransform);
+	PlayFireSound(MuzzleTransform.GetLocation());
 
-	if (WeaponDataRuntime->bInfiniteAmmo == false)
-	{
-		SetCurrentAmmo(GetCurrentAmmo() - WeaponDataRuntime->AmmoPerShot);
-	}
+	ConsumeAmmo(WeaponDataRuntime->AmmoPerShot);
 
 	if (World->LineTraceSingleByChannel(Hit, Start, End, ECC_Visibility, Params))
 	{
@@ -401,8 +456,15 @@ bool UWeaponComponentBase::HandleProjectileCollisionHit(const FHitResult& Hit)
 			nullptr
 		);
 
-		SpawnFXAtLocation(WeaponDataRuntime->FXData.ImpactFX, Hit.Location,
-		                  Hit.ImpactNormal.Rotation().GetInverse());
+		if (UWaterHitLibrary::IsWaterHit(Hit))
+		{
+			SpawnHitscanWaterPuff(this, Hit);
+		}
+		else if (!UWeaponSystemHitSettings::TrySpawnPlayerHit(this, Hit))
+		{
+			SpawnFXAtLocation(WeaponDataRuntime->FXData.ImpactFX, Hit.Location,
+			                  Hit.ImpactNormal.Rotation().GetInverse(), FVector(WeaponDataRuntime->FXData.ImpactFXScale));
+		}
 
 		return true;
 	}
@@ -428,7 +490,9 @@ bool UWeaponComponentBase::HandleProjectileCollisionHit(const FHitResult& Hit)
 
 bool UWeaponComponentBase::CanOwnerFireWeapon() const
 {
-	if (bCanFire == false)
+	// Audit 2026-11-28 G10-2: a reload blocks firing through bIsReloading, so it can't re-enable a weapon its owner
+	// disabled with SetCanFire(false) (the helicopter crash) when it finishes.
+	if (bCanFire == false || bIsReloading)
 	{
 		return false;
 	}
@@ -440,6 +504,12 @@ bool UWeaponComponentBase::CanOwnerFireWeapon() const
 	}
 
 	return IWeaponUserInterface::Execute_CanFireWeapon(Owner, const_cast<UWeaponComponentBase*>(this));
+}
+
+bool UWeaponComponentBase::IsOwnerShotLineBlocked() const
+{
+	const IWeaponUserInterface* WeaponUser = Cast<IWeaponUserInterface>(GetOwner());
+	return WeaponUser != nullptr && WeaponUser->IsShotLineBlocked(this);
 }
 
 FTransform UWeaponComponentBase::GetShotMuzzleTransform() const
@@ -472,6 +542,24 @@ FTransform UWeaponComponentBase::GetShotMuzzleTransform() const
 	return GetMuzzleTransform();
 }
 
+FVector UWeaponComponentBase::GetShotMuzzleLocation() const
+{
+	AActor* Owner = GetOwner();
+	if (IsValid(WeaponDataRuntime) && IsValid(Owner) && Owner->GetClass()->ImplementsInterface(UWeaponUserInterface::StaticClass()))
+	{
+		const FTransform OwnerResolvedMuzzleTransform = IWeaponUserInterface::Execute_GetMuzzleTransform(
+			Owner,
+			const_cast<UWeaponComponentBase*>(this),
+			WeaponDataRuntime->MuzzleSocketName,
+			EWeaponMuzzleTransformUsage::Preview);
+		if (!OwnerResolvedMuzzleTransform.Equals(FTransform::Identity))
+		{
+			return OwnerResolvedMuzzleTransform.GetLocation();
+		}
+	}
+	return GetMuzzleTransform().GetLocation();
+}
+
 void UWeaponComponentBase::FireBeam()
 {
 	if (WeaponDataRuntime->FireType != EFireType::Beam)
@@ -479,10 +567,7 @@ void UWeaponComponentBase::FireBeam()
 		return;
 	}
 
-	if (WeaponDataRuntime->bInfiniteAmmo == false)
-	{
-		SetCurrentAmmo(GetCurrentAmmo() - WeaponDataRuntime->AmmoPerShot);
-	}
+	ConsumeAmmo(WeaponDataRuntime->AmmoPerShot);
 
 	BroadcastWeaponShotFired(GetShotMuzzleTransform());
 
@@ -514,24 +599,26 @@ void UWeaponComponentBase::HandleOnWeaponDataPropertyChanged()
 	SetProjectileClass(GetProjectileClassByType(WeaponDataRuntime->ProjectileType));
 }
 
+// Audit 2026-11-28 G10-2: no recursion and no lock-up with ReloadTime <= 0 or MaxMagazineAmmo <= 0. A reload only starts
+// when there is something to load, never while one runs, and OnReloadFinished sets the magazine directly.
 void UWeaponComponentBase::Reload()
 {
-	UWorld* const World = GetWorld();
-	if (!IsValid(World))
+	if (bIsReloading || !IsValid(WeaponDataRuntime))
 	{
 		return;
 	}
-
-	bCanFire = false;
-	bIsReloading = true;
-
-	FTimerHandle TimerHandle;
-	float InRate = WeaponDataRuntime->ReloadData.ReloadTime;
-	const bool bIsLoop = false;
-
-	if (InRate > 0)
+	if (WeaponDataRuntime->MaxMagazineAmmo <= 0 || GetCurrentAmmo() <= 0)
 	{
-		World->GetTimerManager().SetTimer(TimerHandle, this, &ThisClass::OnReloadFinished, InRate, bIsLoop);
+		// Nothing to load: the weapon stays empty (the CurrentAmmo gate stops it firing).
+		return;
+	}
+
+	const float InRate = WeaponDataRuntime->ReloadData.ReloadTime;
+	UWorld* const World = GetWorld();
+	if (InRate > 0.f && IsValid(World))
+	{
+		bIsReloading = true;
+		World->GetTimerManager().SetTimer(ReloadHandle, this, &ThisClass::OnReloadFinished, InRate, false);
 	}
 	else
 	{
@@ -541,23 +628,27 @@ void UWeaponComponentBase::Reload()
 
 void UWeaponComponentBase::OnReloadFinished()
 {
-	int32 AmmoToSet = 0;
-	int32 ExcessAmmo = GetCurrentAmmo() - WeaponDataRuntime->MaxMagazineAmmo;
-	if (ExcessAmmo >= 0)
-	{
-		AmmoToSet = WeaponDataRuntime->MaxMagazineAmmo;
-	}
-	else
-	{
-		AmmoToSet = WeaponDataRuntime->MaxMagazineAmmo + ExcessAmmo;
-		ExcessAmmo = 0;
-	}
-
-	SetCurrentAmmo(ExcessAmmo);
-	SetCurrentMagazineAmmo(AmmoToSet);
-
-	bCanFire = true;
 	bIsReloading = false;
+	if (!IsValid(WeaponDataRuntime))
+	{
+		return;
+	}
+	// G10-3: the magazine comes out of CurrentAmmo, which already counts every round left.
+	CurrentMagazineAmmo = FMath::Clamp(GetCurrentAmmo(), 0, FMath::Max(0, WeaponDataRuntime->MaxMagazineAmmo));
+}
+
+void UWeaponComponentBase::ConsumeAmmo(int32 Amount)
+{
+	if (!IsValid(WeaponDataRuntime) || WeaponDataRuntime->bInfiniteAmmo || Amount <= 0)
+	{
+		return;
+	}
+	CurrentAmmo = FMath::Max(0, CurrentAmmo - Amount);
+	CurrentMagazineAmmo = FMath::Clamp(CurrentMagazineAmmo - Amount, 0, CurrentAmmo);
+	if (CurrentMagazineAmmo == 0)
+	{
+		Reload();
+	}
 }
 
 void UWeaponComponentBase::ApplyDamage_Implementation(AActor* DamagedActor, FVector const& HitFromDirection,
@@ -580,13 +671,16 @@ void UWeaponComponentBase::ApplyDamage_Implementation(AActor* DamagedActor, FVec
 
 void UWeaponComponentBase::SetCurrentAmmo(const int32 NewCurrentAmmo)
 {
-	if (CurrentAmmo != NewCurrentAmmo)
+	// G10-3: never negative. An empty magazine with no reload running (it ran dry with nothing left to load) refills
+	// at once when ammo comes back (soldier/commander refills); a magazine never holds more than CurrentAmmo.
+	CurrentAmmo = FMath::Max(0, NewCurrentAmmo);
+	if (IsValid(WeaponDataRuntime) && !WeaponDataRuntime->bInfiniteAmmo)
 	{
-		CurrentAmmo = NewCurrentAmmo;
-		if (WeaponViewModel)
+		if (CurrentMagazineAmmo == 0 && !bIsReloading)
 		{
-			WeaponViewModel->SetCurrentAmmo(CurrentAmmo);
+			CurrentMagazineAmmo = FMath::Clamp(CurrentAmmo, 0, FMath::Max(0, WeaponDataRuntime->MaxMagazineAmmo));
 		}
+		CurrentMagazineAmmo = FMath::Min(CurrentMagazineAmmo, CurrentAmmo);
 	}
 }
 
@@ -612,7 +706,9 @@ TSubclassOf<AProjectileBase> UWeaponComponentBase::GetProjectileClassByType(cons
 		return *ProjectileClasses.Find(ProjectileType);
 	}
 
-	return AProjectileBase::StaticClass();
+	// No mapping: return an empty class so FireProjectile does not fire the abstract base into a failed spawn (G10-4).
+	UE_LOG(LogTemp, Warning, TEXT("%s: no ProjectileClasses entry for projectile type %d"), *GetNameSafe(this), static_cast<int32>(ProjectileType));
+	return nullptr;
 }
 
 void UWeaponComponentBase::SetProjectileClass(TSubclassOf<AProjectileBase> NewProjectileClass)
@@ -635,11 +731,56 @@ UNiagaraComponent* UWeaponComponentBase::SpawnFXAtLocation_Implementation(
 	                                                      bAutoDestroy, bShouldAutoActivate);
 }
 
+void UWeaponComponentBase::SpawnShotFX(const FTransform& MuzzleTransform)
+{
+	if (!WeaponDataRuntime)
+	{
+		return;
+	}
+	const FFXData& FX = WeaponDataRuntime->FXData;
+	const FVector Location = MuzzleTransform.GetLocation();
+	const FRotator Rotation = MuzzleTransform.Rotator();
+	if (FX.MuzzleFlashFX != nullptr)
+	{
+		SpawnFXAtLocation(FX.MuzzleFlashFX, Location, Rotation, FVector(FX.MuzzleFlashFXScale));
+	}
+	if (FX.ShellEjectFX != nullptr)
+	{
+		SpawnFXAtLocation(FX.ShellEjectFX, Location, Rotation, FVector(FX.ShellEjectFXScale));
+	}
+}
+
+TFunction<float(const AActor* Owner, const FVector& Location)> UWeaponComponentBase::SoundVolumeScaleProvider;
+
+#if WITH_DEV_AUTOMATION_TESTS
+TFunction<void(const UWeaponComponentBase*, const USoundBase*, float)> UWeaponComponentBase::SoundPlayedTestHook;
+#endif
+
+void UWeaponComponentBase::PlayFireSound(const FVector& Location)
+{
+	if (IsValid(WeaponDataRuntime) && IsValid(WeaponDataRuntime->FXData.FireSound))
+	{
+		PlaySoundAtLocation(WeaponDataRuntime->FXData.FireSound, Location,
+		                    WeaponDataRuntime->FXData.FireSoundVolumeMultiplier);
+	}
+}
+
 void UWeaponComponentBase::PlaySoundAtLocation_Implementation(USoundBase* Sound, FVector Location,
                                                               float VolumeMultiplier, float PitchMultiplier,
                                                               float StartTime)
 {
+#if WITH_DEV_AUTOMATION_TESTS
+	if (SoundPlayedTestHook)
+	{
+		SoundPlayedTestHook(this, Sound, VolumeMultiplier);
+	}
+#endif
+
 	AActor* OwnerActor = GetOwner();
+	if (SoundVolumeScaleProvider)
+	{
+		VolumeMultiplier *= SoundVolumeScaleProvider(OwnerActor, Location);
+	}
 	UGameplayStatics::PlaySoundAtLocation(OwnerActor, Sound, Location, VolumeMultiplier, PitchMultiplier, StartTime);
 }
 
@@ -658,6 +799,10 @@ void UWeaponComponentBase::SetupSpawnedProjectile(AProjectileBase* SpawnedProjec
 
 	if (IsValid(SpawnedProjectile))
 	{
+		if (IsValid(WeaponDataRuntime))
+		{
+			SpawnedProjectile->ShieldSuppressionTime = WeaponDataRuntime->ShieldSuppressionTime;
+		}
 		if (IsValid(WeaponDataRuntime) && IsValid(SpawnedProjectile->MeshComponent))
 		{
 			SpawnedProjectile->Config.Damage = WeaponDataRuntime->DamageData.BaseDamage;
@@ -676,6 +821,14 @@ void UWeaponComponentBase::SetupSpawnedProjectile(AProjectileBase* SpawnedProjec
 		IgnoredActors.Add(Owner);
 		Owner->GetAttachedActors(IgnoredActors, false, true);
 
+		// A weapon on a child actor (e.g. a soldier standing in a nest) also ignores the parent actor and its
+		// attachments, so the shot doesn't hit the cover it's fired from.
+		if (AActor* const ParentActor = Owner->GetParentActor())
+		{
+			IgnoredActors.AddUnique(ParentActor);
+			ParentActor->GetAttachedActors(IgnoredActors, false, true);
+		}
+
 		if (IsValid(SpawnedProjectile->MeshComponent))
 		{
 			for (AActor* IgnoredActor : IgnoredActors)
@@ -691,9 +844,13 @@ void UWeaponComponentBase::SetupSpawnedProjectile(AProjectileBase* SpawnedProjec
 
 		SpawnedProjectile->SetLifeSpan(ProjectileLifeSpan);
 
-		SpawnedProjectile->OnProjectileSetupFinished.Broadcast();
+		// Config first, so OnProjectileSetupFinished listeners see the final collision rules; runtime data may be null (G10-5).
+		if (IsValid(WeaponDataRuntime))
+		{
+			SpawnedProjectile->Config.CollisionRuleConfig = WeaponDataRuntime->ProjectileCollisionRuleConfig;
+		}
 
-		SpawnedProjectile->Config.CollisionRuleConfig = WeaponDataRuntime->ProjectileCollisionRuleConfig;
+		SpawnedProjectile->OnProjectileSetupFinished.Broadcast();
 
 		// TODO: Make Interface call to owner of the component to get it`s tag and set ProjectileFaction
 		// SpawnedProjectile->Config.CollisionRuleConfig.ProjectileFactionTag = ModularWeaponSystem::None;

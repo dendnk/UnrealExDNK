@@ -21,6 +21,18 @@ void UUserWidgetSpawnerComponent::BeginPlay()
     }
 }
 
+void UUserWidgetSpawnerComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+    // The viewport keeps the widget alive: take it off with the owning actor so a respawn does not stack a second one (G10-8).
+    if (IsValid(WidgetInstance))
+    {
+        WidgetInstance->RemoveFromParent();
+    }
+    WidgetInstance = nullptr;
+
+    Super::EndPlay(EndPlayReason);
+}
+
 void UUserWidgetSpawnerComponent::CreateAndAttachWidget()
 {
     if (IsValid(UIClass) == false)

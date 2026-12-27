@@ -9,11 +9,6 @@
       "LoadingPhase": "Default"
     },
     {
-      "Name": "IntersectionTools",
-      "Type": "Runtime",
-      "LoadingPhase": "PreDefault"
-    },
-    {
       "Name": "ModularWeaponSystem",
       "Type": "Runtime",
       "LoadingPhase": "Default"
@@ -43,6 +38,11 @@
     },
     {
       "Name": "ModelViewViewModel",
+      "Enabled": true,
+      "SupportedTargetPlatforms": null
+    },
+    {
+      "Name": "ProceduralMeshComponent",
       "Enabled": true,
       "SupportedTargetPlatforms": null
     }

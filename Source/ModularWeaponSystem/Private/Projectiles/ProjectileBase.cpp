@@ -4,13 +4,20 @@
 #include "Projectiles/ProjectileBase.h"
 
 #include "Components/AudioComponent.h"
+#include "Diagnostics/WeaponCostScope.h"
 #include "GameFramework/ProjectileMovementComponent.h"
+#include "Impact/WeaponSystemHitSettings.h"
 #include "Kismet/GameplayStatics.h"
 #include "NiagaraFunctionLibrary.h"
 #include "Projectiles/ProjectileCollisionRuleUtils.h"
 #include "Types/WeaponTypes.h"
+#include "Water/WaterHitLibrary.h"
+#include "Water/WaterImpactThrottle.h"
+#include "Water/WeaponSystemWaterSettings.h"
 
 DEFINE_LOG_CATEGORY(LogProjectile);
+
+FOnProjectileEndedNative AProjectileBase::OnProjectileEndedNative;
 
 
 AProjectileBase::AProjectileBase()
@@ -55,6 +62,11 @@ void AProjectileBase::BeginPlay()
     {
         LastStuckCheckLocation = GetActorLocation();
         GetWorldTimerManager().SetTimer(StuckFailsafeTimerHandle, this, &AProjectileBase::CheckForStuckProjectile, Config.StuckFailsafeSeconds, true);
+
+        if (IsValid(MovementComponent))
+        {
+            MovementComponent->OnProjectileStop.AddDynamic(this, &AProjectileBase::HandleMovementStopped);
+        }
     }
 }
 
@@ -76,12 +88,27 @@ void AProjectileBase::CustomPlaySoundAtLocation(const UObject* WorldContextObjec
     return UGameplayStatics::PlaySoundAtLocation(WorldContextObject, Sound, Location, VolumeMultiplier, PitchMultiplier, StartTime, AttenuationSettings, ConcurrencySettings, InitialParams);
 }
 
+bool AProjectileBase::IsHomingProjectile() const
+{
+    return IsValid(MovementComponent) && MovementComponent->bIsHomingProjectile;
+}
+
 void AProjectileBase::LifeSpanExpired()
 {
     FHitResult Hit;
     Hit.Location = GetActorLocation();
     Hit.ImpactPoint = GetActorLocation();
+    SetPendingEndReason(EProjectileEndReason::LifeSpan);
     ExplodeProjectile(Hit, Config.bSuppressExplosionFxOnLifespanExpiry);
+}
+
+void AProjectileBase::TickActor(float DeltaTime, ELevelTick TickType, FActorTickFunction& ThisTickFunction)
+{
+#if CSV_PROFILER_STATS
+    CSV_SCOPED_TIMING_STAT(WeaponSystem, Projectiles);
+#endif
+    TRACE_CPUPROFILER_EVENT_SCOPE(WeaponSystem_Projectiles);
+    Super::TickActor(DeltaTime, TickType, ThisTickFunction);
 }
 
 void AProjectileBase::Tick(float DeltaTime)
@@ -115,11 +142,22 @@ void AProjectileBase::ExplodeProjectile(const FHitResult& Hit, bool bSuppressFx,
 
     bIsAlreadyExploded = true;
     GetWorldTimerManager().ClearTimer(StuckFailsafeTimerHandle);
+
+#if !UE_BUILD_SHIPPING
+    // Before the collision goes off: listeners (tests) still see the enemies that hold this projectile as a target,
+    // which the end-overlap of SetActorEnableCollision(false) clears (laser-rocket-defense T13).
+    OnProjectileEndedNative.Broadcast(this, bDestroyedByOtherProjectile ? EProjectileEndReason::RuleDestroyed : PendingEndReason, Hit);
+#endif
     SetActorEnableCollision(false);
 
     ApplyAoEDamage(Hit);
 
-    if (!bSuppressFx && ExplosionEffect != nullptr)
+    // Only hits whose component is the water switch effects; airbursts and interceptions keep theirs (REQ-11).
+    const bool bWaterImpact = !bSuppressFx && TrySpawnWaterImpact(Hit);
+    // A bullet on the player's pawn shows sparks instead of its ground effect (vfx-review-findings REQ-1).
+    const bool bPlayerHit = !bSuppressFx && !bWaterImpact && ShowsPlayerHitEffect()
+        && UWeaponSystemHitSettings::TrySpawnPlayerHit(this, Hit);
+    if (!bSuppressFx && !bWaterImpact && !bPlayerHit && ExplosionEffect != nullptr)
     {
         UNiagaraFunctionLibrary::SpawnSystemAtLocation(this, ExplosionEffect, Hit.Location);
     }
@@ -135,6 +173,42 @@ void AProjectileBase::ExplodeProjectile(const FHitResult& Hit, bool bSuppressFx,
     }
 
     Destroy();
+}
+
+bool AProjectileBase::TrySpawnWaterImpact(const FHitResult& Hit)
+{
+    if (WaterImpact == EProjectileWaterImpact::None || !UWaterHitLibrary::IsWaterHit(Hit))
+    {
+        return false;
+    }
+
+    const UWeaponSystemWaterSettings* Settings = UWeaponSystemWaterSettings::Get();
+    const bool bBulletPuff = WaterImpact == EProjectileWaterImpact::BulletPuff;
+    if (bBulletPuff)
+    {
+        // Per weapon: the weapon's owner fires every bullet of a burst. A throttled puff still counts as a water
+        // impact, so the bullet's ground effect doesn't show on the water instead.
+        UWaterImpactThrottle* Throttle = GetWorld() != nullptr ? GetWorld()->GetSubsystem<UWaterImpactThrottle>() : nullptr;
+        const UObject* ThrottleKey = GetOwner() != nullptr ? static_cast<const UObject*>(GetOwner())
+            : GetInstigator() != nullptr ? static_cast<const UObject*>(GetInstigator()) : static_cast<const UObject*>(GetClass());
+        if (Throttle != nullptr && !Throttle->TryConsume(ThrottleKey, Settings->BulletWaterImpactMinInterval))
+        {
+            return true;
+        }
+    }
+
+    UNiagaraSystem* Effect = WaterImpactEffect != nullptr ? WaterImpactEffect.Get()
+        : (bBulletPuff ? Settings->BulletWaterEffect : Settings->ProjectileWaterEffect).LoadSynchronous();
+    USoundBase* Sound = WaterImpactSound != nullptr ? WaterImpactSound.Get()
+        : (bBulletPuff ? Settings->BulletWaterSound : Settings->ProjectileWaterSound).LoadSynchronous();
+    const FVector Point = Hit.ImpactPoint.IsNearlyZero() ? FVector(Hit.Location) : FVector(Hit.ImpactPoint);
+    const FVector SurfacePoint = UWaterHitLibrary::ProjectOntoWaterSurface(Hit.GetComponent(), Point);
+    UWaterHitLibrary::SpawnWaterEffect(this, Effect, SurfacePoint);
+    if (Sound != nullptr)
+    {
+        CustomPlaySoundAtLocation(this, Sound, SurfacePoint);
+    }
+    return true;
 }
 
 void AProjectileBase::HandleProjectileCollisionHit(AActor* HitActor, const FHitResult& Hit)
@@ -155,6 +229,7 @@ void AProjectileBase::HandleProjectileCollisionHit(AActor* HitActor, const FHitR
         {
             CustomApplyDamage(Config.Damage, this, HitActor);
         }
+        SetPendingEndReason(EProjectileEndReason::Impact);
         ExplodeProjectile(Hit);
         return;
 
@@ -186,12 +261,33 @@ void AProjectileBase::DisappearProjectile()
     GetWorldTimerManager().ClearTimer(StuckFailsafeTimerHandle);
     SetActorEnableCollision(false);
 
+#if !UE_BUILD_SHIPPING
+    OnProjectileEndedNative.Broadcast(this, EProjectileEndReason::Disappeared, FHitResult());
+#endif
+
     if (IdleAudioComponent != nullptr)
     {
         IdleAudioComponent->Stop();
     }
 
     Destroy();
+}
+
+void AProjectileBase::HandleMovementStopped(const FHitResult& ImpactResult)
+{
+    if (bIsAlreadyExploded)
+    {
+        return;
+    }
+
+    UE_LOG(LogProjectile, Log, TEXT("%s stopped without exploding after hitting %s (%s); exploding it."),
+        *GetName(), *GetNameSafe(ImpactResult.GetActor()), *GetNameSafe(ImpactResult.GetComponent()));
+
+    FHitResult Hit = ImpactResult;
+    Hit.Location = GetActorLocation();
+    Hit.ImpactPoint = GetActorLocation();
+    SetPendingEndReason(EProjectileEndReason::MovementStopped);
+    ExplodeProjectile(Hit);
 }
 
 void AProjectileBase::CheckForStuckProjectile()
@@ -210,6 +306,7 @@ void AProjectileBase::CheckForStuckProjectile()
         FHitResult Hit;
         Hit.Location = CurrentLocation;
         Hit.ImpactPoint = CurrentLocation;
+        SetPendingEndReason(EProjectileEndReason::StuckTimer);
         ExplodeProjectile(Hit);
         return;
     }
