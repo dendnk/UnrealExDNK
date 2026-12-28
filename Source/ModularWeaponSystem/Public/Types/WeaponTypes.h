@@ -67,6 +67,8 @@ enum class EProjectileType : uint8
 	HighExplosiveRocket		UMETA(DisplayName = "High Explosive Rocket"),
 	// Simple decoy: falls under gravity, no damage, brief fixed lifetime
 	Flare					UMETA(DisplayName = "Flare"),
+	// Normal rocket flight, no blast: leaves a ball at the impact point that fires a fan of lasers (HeliAce "Piercing Beams")
+	LaserBallRocket			UMETA(DisplayName = "Laser Ball Rocket"),
 };
 
 USTRUCT(BlueprintType)
